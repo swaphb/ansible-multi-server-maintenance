@@ -1,0 +1,115 @@
+---
+- name: Guard security-only mode on Alpine Linux unless full upgrade is explicitly allowed
+  ansible.builtin.assert:
+    that:
+      - not (maint_patch_mode == 'security' and not (maint_alpine_allow_full_upgrade | default(false) | bool))
+    fail_msg: >-
+      Alpine Linux APK does not filter security-only updates natively on {{ inventory_hostname }}.
+      Set maint_patch_mode=all or maint_alpine_allow_full_upgrade=true to run APK upgrades.
+  changed_when: false
+
+- name: Update APK package index on Alpine Linux
+  ansible.builtin.command:
+    argv:
+      - apk
+      - update
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Inspect pending APK upgrades for exemption filtering
+  ansible.builtin.command:
+    argv:
+      - apk
+      - version
+      - -l
+      - "<"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_alpine_pending_res
+  when: (maint_effective_os_exempt_packages | default([]) | length) > 0
+
+- name: Compute non-exempt APK upgrade package list when exemptions are configured
+  ansible.builtin.set_fact:
+    _maint_alpine_allowed_pkgs_json: >-
+      {%- set allowed = [] -%}
+      {%- set exempts = maint_effective_os_exempt_packages | default([]) -%}
+      {%- for line in (_maint_alpine_pending_res.stdout_lines | default([])) -%}
+        {%- if ' < ' in line -%}
+          {%- set left = line.split(' < ')[0] | trim -%}
+          {%- set nv_parts = left.rsplit('-', 2) -%}
+          {%- set pkg_name = nv_parts[0] if (nv_parts | length >= 3) else left -%}
+          {%- set ex_ns = namespace(hit=false) -%}
+          {%- for pat in exempts -%}
+            {%- set rx = '^' ~ (pat | string | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$' -%}
+            {%- if pkg_name is regex(rx) -%}
+              {%- set ex_ns.hit = true -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if not ex_ns.hit and pkg_name not in allowed -%}
+            {%- set _ = allowed.append(pkg_name) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ allowed | sort | to_json }}
+  when: (maint_effective_os_exempt_packages | default([]) | length) > 0
+
+- name: Parse non-exempt APK upgrade package list
+  ansible.builtin.set_fact:
+    _maint_alpine_allowed_pkgs: "{{ _maint_alpine_allowed_pkgs_json | from_json }}"
+  when: (maint_effective_os_exempt_packages | default([]) | length) > 0
+
+- name: Upgrade all APK packages on Alpine Linux (no exemptions configured)
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['apk', 'upgrade', '--available']
+        + (['--simulate'] if ansible_check_mode else [])
+      }}
+  check_mode: false
+  register: _maint_apk_upgrade_all_res
+  changed_when: >-
+    (not ansible_check_mode)
+    and ('Upgrading ' in (_maint_apk_upgrade_all_res.stdout | default(''))
+         or 'Installing ' in (_maint_apk_upgrade_all_res.stdout | default('')))
+  when: (maint_effective_os_exempt_packages | default([]) | length) == 0
+
+- name: Upgrade non-exempt APK packages on Alpine Linux
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['apk', 'add', '--upgrade']
+        + (['--simulate'] if ansible_check_mode else [])
+        + _maint_alpine_allowed_pkgs
+      }}
+  check_mode: false
+  register: _maint_apk_upgrade_filtered_res
+  changed_when: >-
+    (not ansible_check_mode)
+    and ('Upgrading ' in (_maint_apk_upgrade_filtered_res.stdout | default(''))
+         or 'Installing ' in (_maint_apk_upgrade_filtered_res.stdout | default('')))
+  when:
+    - (maint_effective_os_exempt_packages | default([]) | length) > 0
+    - (_maint_alpine_allowed_pkgs | default([]) | length) > 0
+
+- name: Re-check running kernel module directory on Alpine Linux (non-LXC)
+  ansible.builtin.stat:
+    path: "/lib/modules/{{ maint_kernel_version }}"
+  check_mode: false
+  register: _maint_alpine_post_kmod_stat
+  when: not (maint_effective_is_lxc | default(false) | bool)
+
+- name: Refresh Alpine Linux reboot-required fact
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {{
+        (not (maint_effective_is_lxc | default(false) | bool))
+        and (not (_maint_alpine_post_kmod_stat.stat.exists | default(true)))
+      }}
+    maint_reboot_reason: >-
+      {{
+        'running kernel modules replaced'
+        if ((not (maint_effective_is_lxc | default(false) | bool))
+            and (not (_maint_alpine_post_kmod_stat.stat.exists | default(true))))
+        else 'none'
+      }}

@@ -1,0 +1,99 @@
+---
+- name: Validate OS maintenance configuration variables
+  ansible.builtin.assert:
+    that:
+      - maint_patch_mode in ['check_only', 'security', 'all']
+      - maint_service_restart_policy in ['report', 'allowlist', 'safe_only']
+      - maint_effective_distro is defined
+      - >-
+        maint_effective_distro in [
+          'debian', 'redhat', 'suse', 'arch', 'alpine',
+          'flatcar', 'fedora_coreos', 'microos', 'macos'
+        ]
+    fail_msg: >-
+      Invalid OS maintenance inputs on {{ inventory_hostname }}:
+      maint_patch_mode='{{ maint_patch_mode }}',
+      maint_service_restart_policy='{{ maint_service_restart_policy }}',
+      maint_effective_distro='{{ maint_effective_distro | default("undefined") }}'.
+      Ensure roles/preflight runs before roles/os_maintenance.
+  changed_when: false
+
+- name: Ensure effective OS exempt package list is initialized
+  ansible.builtin.set_fact:
+    maint_effective_os_exempt_packages: "{{ maint_effective_os_exempt_packages | default(maint_os_exempt_packages | default([])) }}"
+
+- name: Determine whether OS update or staging action is active on host
+  ansible.builtin.set_fact:
+    _maint_os_action_active: >-
+      {{
+        (
+          (maint_is_immutable | default(false) | bool)
+          and (maint_apply_updates | default(false) | bool or maint_stage_update | default(false) | bool)
+        )
+        or (
+          (not (maint_is_immutable | default(false) | bool))
+          and (maint_apply_updates | default(false) | bool)
+          and (maint_patch_mode != 'check_only')
+        )
+      }}
+
+- name: Run optional pre-patch hook before OS maintenance
+  ansible.builtin.command:
+    argv: >-
+      {{
+        maint_pre_patch_hook
+        if (maint_pre_patch_hook is sequence and maint_pre_patch_hook is not string)
+        else (maint_pre_patch_hook | split)
+      }}
+  no_log: true
+  changed_when: true
+  when:
+    - _maint_os_action_active | bool
+    - not ansible_check_mode
+    - (maint_pre_patch_hook | default('') | length) > 0
+
+- name: Report OS maintenance skipped when updates and staging are not enabled
+  ansible.builtin.debug:
+    msg: >-
+      Skipping OS patching/staging on {{ inventory_hostname }}
+      (distro={{ maint_effective_distro }},
+      maint_apply_updates={{ maint_apply_updates | default(false) | bool }},
+      maint_stage_update={{ maint_stage_update | default(false) | bool }},
+      maint_patch_mode={{ maint_patch_mode }}).
+  when: not (_maint_os_action_active | bool)
+
+- name: Execute distro-specific OS maintenance tasks
+  ansible.builtin.include_tasks: "distros/{{ maint_effective_distro }}.yml"
+  when: _maint_os_action_active | bool
+
+- name: Evaluate and apply stale service restart policy
+  ansible.builtin.include_tasks: service_restarts.yml
+  when:
+    - not (maint_is_immutable | default(false) | bool)
+    - maint_effective_distro != 'macos'
+    - not (maint_raw_mode | default(false) | bool)
+
+- name: Execute opt-in package, journal, and kernel cleanup tasks
+  ansible.builtin.include_tasks: cleanup.yml
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - >-
+      (maint_cleanup_pkg_autoremove | default(false) | bool)
+      or (maint_cleanup_pkg_cache | default(false) | bool)
+      or (maint_journal_vacuum_enabled | default(false) | bool)
+      or (maint_cleanup_old_kernels | default(false) | bool)
+
+- name: Run optional post-patch hook after OS maintenance
+  ansible.builtin.command:
+    argv: >-
+      {{
+        maint_post_patch_hook
+        if (maint_post_patch_hook is sequence and maint_post_patch_hook is not string)
+        else (maint_post_patch_hook | split)
+      }}
+  no_log: true
+  changed_when: true
+  when:
+    - _maint_os_action_active | bool
+    - not ansible_check_mode
+    - (maint_post_patch_hook | default('') | length) > 0

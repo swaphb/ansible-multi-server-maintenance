@@ -1,0 +1,157 @@
+---
+- name: Refresh Zypper repository metadata
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - --non-interactive
+      - refresh
+  check_mode: false
+  changed_when: false
+  register: _maint_zypper_refresh_res
+  retries: 3
+  delay: 10
+  until: _maint_zypper_refresh_res.rc == 0
+
+- name: Inspect existing Zypper package locks
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - --non-interactive
+      - locks
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_zypper_locks_res
+
+- name: Identify exempt packages not yet locked in Zypper
+  ansible.builtin.set_fact:
+    _maint_zypper_missing_locks_json: >-
+      {%- set locked = [] -%}
+      {%- for line in (_maint_zypper_locks_res.stdout_lines | default([])) -%}
+        {%- if '|' in line and not line.strip().startswith('#') and not line.strip().startswith('---') -%}
+          {%- set cols = line.split('|') | map('trim') | list -%}
+          {%- if cols | length >= 2 and (cols[1] | length > 0) -%}
+            {%- set _ = locked.append(cols[1]) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- set missing = [] -%}
+      {%- for pkg in (maint_effective_os_exempt_packages | default([])) -%}
+        {%- if pkg not in locked and pkg not in missing -%}
+          {%- set _ = missing.append(pkg) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ missing | to_json }}
+
+- name: Parse missing Zypper locks list
+  ansible.builtin.set_fact:
+    _maint_zypper_missing_locks: "{{ _maint_zypper_missing_locks_json | from_json }}"
+
+- name: Add Zypper package locks for exempt packages when maint_suse_manage_locks is enabled
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - --non-interactive
+      - addlock
+      - "{{ item }}"
+  loop: "{{ _maint_zypper_missing_locks }}"
+  changed_when: true
+  when:
+    - maint_suse_manage_locks | default(true) | bool
+    - (_maint_zypper_missing_locks | length) > 0
+    - not ansible_check_mode
+
+- name: Refuse Zypper upgrade when exempt packages are unlocked and lock management is disabled
+  ansible.builtin.assert:
+    that:
+      - (_maint_zypper_missing_locks | length) == 0
+    fail_msg: >-
+      Refusing SUSE upgrade on {{ inventory_hostname }}: exempt packages are not
+      locked in Zypper (maint_suse_manage_locks=false):
+      {{ _maint_zypper_missing_locks | join(', ') }}.
+  changed_when: false
+  when: not (maint_suse_manage_locks | default(true) | bool)
+
+- name: Guard Tumbleweed full upgrade behind explicit maint_suse_allow_dup opt-in
+  ansible.builtin.assert:
+    that:
+      - >-
+        not ('tumbleweed' in (maint_os_version | default('') | lower)
+             and maint_patch_mode == 'all'
+             and not (maint_suse_allow_dup | default(false) | bool))
+    fail_msg: >-
+      openSUSE Tumbleweed requires 'zypper dup' for full upgrades.
+      Set maint_suse_allow_dup=true explicitly to allow distribution upgrades on
+      {{ inventory_hostname }}.
+  changed_when: false
+
+- name: Apply Zypper security patches on SUSE host
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['zypper', '--non-interactive', 'patch', '--category', 'security']
+        + (['--dry-run'] if ansible_check_mode else [])
+      }}
+  check_mode: false
+  register: _maint_zypper_sec_res
+  changed_when: >-
+    (not ansible_check_mode)
+    and ('Nothing to do.' not in (_maint_zypper_sec_res.stdout | default('')))
+  failed_when: (_maint_zypper_sec_res.rc | default(1)) not in [0, 102, 103]
+  when: maint_patch_mode == 'security'
+
+- name: Apply Zypper full update or dup on SUSE host
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['zypper', '--non-interactive', ('dup' if (maint_suse_allow_dup | default(false) | bool) else 'update')]
+        + (['--dry-run'] if ansible_check_mode else [])
+      }}
+  check_mode: false
+  register: _maint_zypper_all_res
+  changed_when: >-
+    (not ansible_check_mode)
+    and ('Nothing to do.' not in (_maint_zypper_all_res.stdout | default('')))
+  failed_when: (_maint_zypper_all_res.rc | default(1)) not in [0, 102, 103]
+  when: maint_patch_mode == 'all'
+
+- name: Re-check SUSE reboot requirement via zypper needs-rebooting
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - needs-rebooting
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_zypper_post_reboot
+
+- name: Re-check stale services via zypper ps -s
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - ps
+      - -s
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_zypper_post_ps
+
+- name: Parse SUSE post-patch stale services list
+  ansible.builtin.set_fact:
+    _maint_zypper_post_stale_json: >-
+      {%- set stale = [] -%}
+      {%- for line in (_maint_zypper_post_ps.stdout_lines | default([])) -%}
+        {%- if '|' in line and not line.strip().startswith('PID') and not line.strip().startswith('---') -%}
+          {%- set cols = line.split('|') | map('trim') | list -%}
+          {%- if cols | length >= 4 and (cols[3] | length > 0) and cols[3] not in stale -%}
+            {%- set _ = stale.append(cols[3]) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ stale | sort | to_json }}
+
+- name: Refresh SUSE post-patch reboot and stale-service facts
+  ansible.builtin.set_fact:
+    maint_reboot_required: "{{ (_maint_zypper_post_reboot.rc | default(0)) == 102 }}"
+    maint_reboot_reason: "{{ 'zypper needs-rebooting' if ((_maint_zypper_post_reboot.rc | default(0)) == 102) else 'none' }}"
+    maint_stale_services: "{{ _maint_zypper_post_stale_json | from_json }}"

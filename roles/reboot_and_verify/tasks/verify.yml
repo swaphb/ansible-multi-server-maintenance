@@ -1,0 +1,388 @@
+---
+# Read-only post-maintenance verification. Runs cleanly in --check mode.
+
+# ---------------------------------------------------------------------------
+# Raw-mode verification path (Python-less Flatcar / Alpine)
+# ---------------------------------------------------------------------------
+- name: Run raw-mode read-only verification
+  when: maint_raw_mode | default(false) | bool
+  block:
+    - name: Read kernel version in raw mode
+      ansible.builtin.raw: uname -r
+      check_mode: false
+      changed_when: false
+      register: _maint_ver_raw_uname
+
+    - name: Read /etc/os-release in raw mode
+      ansible.builtin.raw: cat /etc/os-release
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_raw_os
+
+    - name: Check Flatcar update_engine_client status in raw mode
+      ansible.builtin.raw: update_engine_client -status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_raw_flatcar
+      when: (maint_effective_distro | default('')) == 'flatcar'
+
+    - name: Emit raw-mode post-maintenance verification summary
+      ansible.builtin.debug:
+        msg: >-
+          Verify [{{ inventory_hostname }}] (raw_mode):
+          kernel={{ _maint_ver_raw_uname.stdout | default('') | trim }},
+          flatcar_status={{ (_maint_ver_raw_flatcar.stdout | default('n/a') | trim) if (_maint_ver_raw_flatcar is defined) else 'n/a' }}
+
+# ---------------------------------------------------------------------------
+# Standard read-only verification path
+# ---------------------------------------------------------------------------
+- name: Run standard read-only post-maintenance verification
+  when: not (maint_raw_mode | default(false) | bool)
+  block:
+    - name: Refresh minimal OS and kernel facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "min"
+      check_mode: false
+
+    - name: Infer distro profile when verify.yml is invoked standalone
+      ansible.builtin.set_fact:
+        maint_effective_distro: >-
+          {%- if ansible_facts.get('system', '') == 'Darwin' or ansible_facts.get('os_family', '') == 'Darwin' -%}
+            macos
+          {%- elif (ansible_facts.get('distribution', '') | lower) == 'flatcar' -%}
+            flatcar
+          {%- elif ansible_facts.get('os_family', '') == 'Debian' -%}
+            debian
+          {%- elif ansible_facts.get('os_family', '') == 'RedHat' -%}
+            redhat
+          {%- elif ansible_facts.get('os_family', '') == 'Suse' -%}
+            suse
+          {%- elif ansible_facts.get('os_family', '') == 'Archlinux' -%}
+            arch
+          {%- elif ansible_facts.get('os_family', '') == 'Alpine' -%}
+            alpine
+          {%- else -%}
+            unknown
+          {%- endif -%}
+      when: maint_effective_distro is not defined
+
+    - name: Record verified OS and kernel versions
+      ansible.builtin.set_fact:
+        maint_verified_os: >-
+          {{
+            maint_os_version
+            | default(
+                (ansible_facts.get('distribution', 'unknown') ~ ' ' ~ ansible_facts.get('distribution_version', '')) | trim
+              )
+          }}
+        maint_verified_kernel: "{{ ansible_facts.get('kernel', 'unknown') }}"
+
+    # Immutable OS post-boot status checks
+    - name: Verify Flatcar update_engine_client status
+      ansible.builtin.command:
+        argv:
+          - update_engine_client
+          - -status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_flatcar_uec
+      when: maint_effective_distro == 'flatcar'
+
+    - name: Verify Flatcar update-engine systemd service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - update-engine
+      check_mode: false
+      changed_when: false
+      register: _maint_ver_flatcar_svc
+      when: maint_effective_distro == 'flatcar'
+
+    - name: Verify Fedora CoreOS rpm-ostree deployment status
+      ansible.builtin.command:
+        argv:
+          - rpm-ostree
+          - status
+          - --json
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_coreos_status
+      when: maint_effective_distro == 'fedora_coreos'
+
+    - name: Verify openSUSE MicroOS transactional-update status
+      ansible.builtin.command:
+        argv:
+          - transactional-update
+          - status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_microos_status
+      when: maint_effective_distro == 'microos'
+
+    - name: Record immutable OS verification summary fact
+      ansible.builtin.set_fact:
+        maint_verified_immutable_status: >-
+          {%- if maint_effective_distro == 'flatcar' -%}
+            update-engine={{ _maint_ver_flatcar_svc.stdout | default('unknown') | trim }},
+            pending_reboot={{ 'UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_ver_flatcar_uec.stdout | default('')) }}
+          {%- elif maint_effective_distro == 'fedora_coreos' -%}
+            {%- set coreos_ok = ((_maint_ver_coreos_status.rc | default(1)) == 0)
+                and ((_maint_ver_coreos_status.stdout | default('') | trim | length) > 0) -%}
+            {%- set parsed = (_maint_ver_coreos_status.stdout | from_json) if coreos_ok else {} -%}
+            {%- set deps = parsed.get('deployments', []) -%}
+            booted={{ deps[0].get('version', 'unknown') if (deps | length > 0) else 'unknown' }},
+            pending_reboot={{ (deps | length > 1) and (not (deps[0].get('booted', true) | bool)) }}
+          {%- elif maint_effective_distro == 'microos' -%}
+            {{ (_maint_ver_microos_status.stdout_lines | default(['unknown']) | first) | trim }}
+          {%- else -%}
+            n/a
+          {%- endif -%}
+
+    # Failed units check
+    - name: Check failed systemd units on systemd Linux hosts
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --failed
+          - --no-legend
+          - --no-pager
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_systemd_failed
+      when: maint_effective_distro not in ['alpine', 'macos']
+
+    - name: Check crashed OpenRC services on Alpine hosts
+      ansible.builtin.command:
+        argv:
+          - rc-status
+          - --crashed
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_openrc_crashed
+      when: maint_effective_distro == 'alpine'
+
+    - name: Parse verified failed units list
+      ansible.builtin.set_fact:
+        _maint_ver_failed_units_json: >-
+          {%- set units = [] -%}
+          {%- if maint_effective_distro == 'alpine' -%}
+            {%- for line in (_maint_ver_openrc_crashed.stdout_lines | default([])) -%}
+              {%- set cleaned = line | trim -%}
+              {%- if cleaned | length > 0 -%}
+                {%- set _ = units.append(cleaned) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- elif maint_effective_distro != 'macos' -%}
+            {%- for line in (_maint_ver_systemd_failed.stdout_lines | default([])) -%}
+              {%- set cleaned = line | regex_replace('^[^A-Za-z0-9@._-]+', '') | trim -%}
+              {%- if cleaned | length > 0 -%}
+                {%- set _ = units.append(cleaned.split()[0]) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ units | to_json }}
+
+    - name: Record verified failed units list
+      ansible.builtin.set_fact:
+        maint_verified_failed_units: "{{ _maint_ver_failed_units_json | from_json }}"
+
+    # Config drift scan (.dpkg-dist, .dpkg-old, .rpmnew, .rpmsave, .pacnew, .pacsave)
+    - name: Scan for package configuration drift files under maint_verify_config_drift_paths
+      ansible.builtin.find:
+        paths: "{{ maint_verify_config_drift_paths | default(['/etc']) }}"
+        recurse: true
+        file_type: file
+        patterns:
+          - "*.dpkg-dist"
+          - "*.dpkg-old"
+          - "*.rpmnew"
+          - "*.rpmsave"
+          - "*.pacnew"
+          - "*.pacsave"
+      check_mode: false
+      failed_when: false
+      register: _maint_ver_drift_find
+      when: maint_effective_distro != 'macos'
+
+    - name: Record configuration drift files fact
+      ansible.builtin.set_fact:
+        maint_config_drift_files: >-
+          {{
+            (_maint_ver_drift_find.files | default([]) | map(attribute='path') | sort | list)
+            if (_maint_ver_drift_find is defined and not (_maint_ver_drift_find.skipped | default(false)))
+            else []
+          }}
+
+    # Requested service health assertions (maint_verify_services)
+    - name: Verify requested systemd services are active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - "{{ item }}"
+      check_mode: false
+      changed_when: false
+      loop: "{{ maint_verify_services | default([]) }}"
+      when:
+        - maint_effective_distro not in ['alpine', 'macos']
+        - (maint_verify_services | default([]) | length) > 0
+
+    - name: Verify requested OpenRC services are running on Alpine
+      ansible.builtin.command:
+        argv:
+          - rc-service
+          - "{{ item }}"
+          - status
+      check_mode: false
+      changed_when: false
+      loop: "{{ maint_verify_services | default([]) }}"
+      when:
+        - maint_effective_distro == 'alpine'
+        - (maint_verify_services | default([]) | length) > 0
+
+    # Container runtime checks (Docker / Podman)
+    - name: Check whether Docker or Podman binaries are installed
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      check_mode: false
+      register: _maint_ver_ctr_bins
+      loop:
+        - /usr/bin/docker
+        - /usr/local/bin/docker
+        - /usr/bin/podman
+        - /usr/local/bin/podman
+
+    - name: Check Docker daemon health when Docker binary is present
+      ansible.builtin.command:
+        argv:
+          - docker
+          - info
+          - --format
+          - "{{ '{{.ServerVersion}}' }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_docker_info
+      when: >-
+        (_maint_ver_ctr_bins.results
+         | selectattr('item', 'search', '/docker$')
+         | selectattr('stat.exists', 'equalto', true)
+         | list | length) > 0
+
+    - name: Check Podman runtime health when Podman binary is present
+      ansible.builtin.command:
+        argv:
+          - podman
+          - info
+          - --format
+          - "{{ '{{.Version.Version}}' }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_ver_podman_info
+      when: >-
+        (_maint_ver_ctr_bins.results
+         | selectattr('item', 'search', '/podman$')
+         | selectattr('stat.exists', 'equalto', true)
+         | list | length) > 0
+
+    - name: Record container runtime health summary fact
+      ansible.builtin.set_fact:
+        maint_verified_container_runtime: >-
+          {%- set parts = [] -%}
+          {%- if _maint_ver_docker_info is defined and not (_maint_ver_docker_info.skipped | default(false)) -%}
+            {%- set d_state = (_maint_ver_docker_info.stdout | trim) if ((_maint_ver_docker_info.rc | default(1)) == 0) else 'inactive' -%}
+            {%- set _ = parts.append('docker=' ~ d_state) -%}
+          {%- endif -%}
+          {%- if _maint_ver_podman_info is defined and not (_maint_ver_podman_info.skipped | default(false)) -%}
+            {%- set p_state = (_maint_ver_podman_info.stdout | trim) if ((_maint_ver_podman_info.rc | default(1)) == 0) else 'inactive' -%}
+            {%- set _ = parts.append('podman=' ~ p_state) -%}
+          {%- endif -%}
+          {{ parts | join(', ') if (parts | length > 0) else 'none' }}
+
+    # Optional Gitea Actions runner health verification (NEVER reads runner.env)
+    - name: Verify Gitea Actions runner health when enabled
+      when: maint_gitea_runner_enabled | default(false) | bool
+      block:
+        - name: Assert Gitea runner systemd service is active
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - is-active
+              - "{{ maint_gitea_runner_service }}"
+          check_mode: false
+          changed_when: false
+          register: _maint_ver_gitea_svc
+
+        - name: Inspect Gitea runner container running state without reading env
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - --format
+              - "{{ '{{.State.Running}}' }}"
+              - "{{ maint_gitea_runner_container }}"
+          check_mode: false
+          changed_when: false
+          register: _maint_ver_gitea_ctr
+
+        - name: Assert Gitea runner container is running
+          ansible.builtin.assert:
+            that:
+              - (_maint_ver_gitea_ctr.stdout | default('') | trim | lower) == 'true'
+            fail_msg: >-
+              Gitea runner container '{{ maint_gitea_runner_container }}' on
+              {{ inventory_hostname }} is not running (State.Running={{ _maint_ver_gitea_ctr.stdout | default('unknown') | trim }}).
+          changed_when: false
+
+    # Optional dependent host reachability verification after reboot
+    - name: Wait for dependent hosts to return reachable after reboot when opted in
+      ansible.builtin.wait_for_connection:
+        timeout: "{{ maint_dependent_verify_timeout | int }}"
+      delegate_to: "{{ item }}"
+      become: false
+      check_mode: false
+      loop: "{{ maint_resolved_dependents | default([]) | difference([inventory_hostname]) }}"
+      when:
+        - maint_verify_dependents_after_reboot | default(false) | bool
+        - not ansible_check_mode
+        - (maint_resolved_dependents | default([]) | difference([inventory_hostname]) | length) > 0
+
+    - name: Emit concise post-maintenance verification summary
+      ansible.builtin.debug:
+        msg: >-
+          Verify [{{ inventory_hostname }}]:
+          distro={{ maint_effective_distro }} ({{ maint_verified_os }}),
+          kernel={{ maint_verified_kernel }},
+          immutable={{ maint_verified_immutable_status }},
+          failed_units={{ maint_verified_failed_units | length }},
+          config_drift_files={{ maint_config_drift_files | length }},
+          verified_services={{ maint_verify_services | default([]) }},
+          containers={{ maint_verified_container_runtime }},
+          gitea_runner={{ 'healthy' if (maint_gitea_runner_enabled | default(false) | bool) else 'disabled' }}
+
+    - name: Report detected configuration drift files when present
+      ansible.builtin.debug:
+        msg: >-
+          Config drift files on {{ inventory_hostname }}:
+          {{ maint_config_drift_files | join(', ') }}
+      when: (maint_config_drift_files | length) > 0
+
+    - name: Fail verification if unexpected failed units exist
+      ansible.builtin.assert:
+        that:
+          - (maint_verified_failed_units | length) == 0
+        fail_msg: >-
+          Post-maintenance verification failed on {{ inventory_hostname }}:
+          failed units detected: {{ maint_verified_failed_units | join(', ') }}.
+      changed_when: false
+      when: maint_verify_fail_on_failed_units | default(true) | bool

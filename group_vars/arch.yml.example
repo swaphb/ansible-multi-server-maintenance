@@ -1,0 +1,19 @@
+# Arch Linux / EndeavourOS group defaults.
+# Copy to group_vars/arch.yml (gitignored) to customize.
+
+maint_distro_profile: arch
+ansible_user: arch
+
+# Arch Linux does not support partial upgrades.
+# `maint_patch_mode: security` is refused unless full upgrades are explicitly allowed.
+maint_arch_allow_full_upgrade: false
+
+# OS packages passed to `pacman --ignore`
+maint_os_exempt_packages: []
+
+# Optional package cache cleanup (opt-in)
+maint_cleanup_pkg_cache: false
+
+# Services asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - sshd

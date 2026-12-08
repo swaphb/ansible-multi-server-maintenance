@@ -1,0 +1,127 @@
+---
+- name: Gate rolling reboots and build dependency-safe reboot waves
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Assert explicit opt-in flag maint_reboot=true
+      ansible.builtin.assert:
+        that:
+          - maint_reboot | default(false) | bool
+        fail_msg: >-
+          Refusing to run rolling reboots without explicit opt-in.
+          Pass '-e maint_reboot=true' to permit reboots.
+      run_once: true
+      when: not (maint_site_mode | default(false) | bool)
+
+    - name: Initialize shared failed hosts tracker for reboot waves
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: []
+      delegate_to: localhost
+      delegate_facts: true
+      run_once: true
+      when: maint_reboot | default(false) | bool
+
+    - name: Detect Ansible control node
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: control_node.yml
+      when: maint_reboot | default(false) | bool
+
+    - name: Build dependency graph and HA-safe reboot waves
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: dependency_graph.yml
+      vars:
+        maint_graph_mode: reboot
+        maint_dependency_mode: reboot
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 0
+  hosts: maint_wave_0
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 0
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 1
+  hosts: maint_wave_1
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 1
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 2
+  hosts: maint_wave_2
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 2
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 3
+  hosts: maint_wave_3
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 3
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 4
+  hosts: maint_wave_4
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 4
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 5
+  hosts: maint_wave_5
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 5
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 6
+  hosts: maint_wave_6
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 6
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot wave 7
+  hosts: maint_wave_7
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot wave 7
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool
+
+- name: Reboot control-node final wave
+  hosts: maint_wave_control
+  gather_facts: false
+  serial: "{{ maint_reboot_batch_size | default(1) }}"
+  max_fail_percentage: 0
+  tasks:
+    - name: Execute reboot control-node wave
+      ansible.builtin.import_tasks: tasks/reboot_wave.yml
+      when: maint_reboot | default(false) | bool

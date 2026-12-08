@@ -1,0 +1,79 @@
+---
+- name: Apply security-only DNF updates on RedHat-family host
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    security: true
+    exclude: "{{ maint_effective_os_exempt_packages | default([]) }}"
+  register: _maint_dnf_sec_res
+  retries: "{{ maint_dnf_retries | int }}"
+  delay: "{{ maint_dnf_delay | int }}"
+  until: _maint_dnf_sec_res is succeeded
+  when: maint_patch_mode == 'security'
+
+- name: Apply full DNF package updates on RedHat-family host
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    exclude: "{{ maint_effective_os_exempt_packages | default([]) }}"
+  register: _maint_dnf_all_res
+  retries: "{{ maint_dnf_retries | int }}"
+  delay: "{{ maint_dnf_delay | int }}"
+  until: _maint_dnf_all_res is succeeded
+  when: maint_patch_mode == 'all'
+
+- name: Run optional read-only RPM package verification
+  ansible.builtin.command:
+    argv:
+      - rpm
+      - --verify
+      - --all
+      - --nomtime
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_rpm_verify_res
+  when: maint_dnf_rpm_verify | default(false) | bool
+
+- name: Report optional RPM verification findings
+  ansible.builtin.debug:
+    msg: >-
+      RPM verification on {{ inventory_hostname }} reported
+      {{ _maint_rpm_verify_res.stdout_lines | default([]) | length }} differing entries.
+  when:
+    - maint_dnf_rpm_verify | default(false) | bool
+    - (_maint_rpm_verify_res.stdout_lines | default([]) | length) > 0
+
+- name: Re-check reboot requirement via needs-restarting -r
+  ansible.builtin.command:
+    argv:
+      - needs-restarting
+      - -r
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_rh_post_reboot
+
+- name: Re-check stale services via needs-restarting -s
+  ansible.builtin.command:
+    argv:
+      - needs-restarting
+      - -s
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_rh_post_stale
+
+- name: Refresh RedHat post-patch reboot and stale-service facts
+  ansible.builtin.set_fact:
+    maint_reboot_required: "{{ (_maint_rh_post_reboot.rc | default(0)) == 1 }}"
+    maint_reboot_reason: "{{ 'needs-restarting -r' if ((_maint_rh_post_reboot.rc | default(0)) == 1) else 'none' }}"
+    maint_stale_services: >-
+      {{
+        (_maint_rh_post_stale.stdout_lines | default([]))
+        | map('trim')
+        | reject('equalto', '')
+        | unique
+        | sort
+        | list
+      }}

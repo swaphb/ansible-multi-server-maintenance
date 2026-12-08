@@ -1,0 +1,475 @@
+---
+# Node.js global package managers: npm, pnpm, yarn, bun
+
+# --- npm ---
+- name: Manage global npm packages
+  when: (maint_npm_packages | length > 0) or (maint_npm_update_all_global | bool)
+  block:
+    - name: Check whether npm binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - npm
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_npm_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when npm is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: npm binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping npm global package maintenance.
+      when:
+        - extra_packages_npm_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when npm is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          npm binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_npm_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Run npm global maintenance when npm is available
+      when: extra_packages_npm_bin.rc == 0
+      block:
+        - name: Inspect outdated global npm packages
+          ansible.builtin.command:
+            argv:
+              - npm
+              - outdated
+              - -g
+              - --json
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_npm_outdated_res
+          check_mode: false
+          changed_when: false
+          failed_when: extra_packages_npm_outdated_res.rc not in [0, 1]
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+        - name: Parse outdated global npm packages and apply exemptions
+          ansible.builtin.set_fact:
+            extra_packages_npm_outdated: >-
+              {{
+                (extra_packages_npm_outdated_res.stdout | from_json)
+                if (extra_packages_npm_outdated_res.stdout | default('') | trim | length > 0)
+                else {}
+              }}
+            extra_packages_npm_exempt: >-
+              {{
+                (maint_extra_exempt_packages.npm | default([]))
+                + (
+                    maint_risky_skip_packages.npm
+                    if (maint_risky_skip_packages is defined and maint_risky_skip_packages is mapping and maint_risky_skip_packages.npm is defined)
+                    else []
+                  )
+              }}
+
+        - name: Compute non-exempt outdated global npm packages
+          ansible.builtin.set_fact:
+            extra_packages_npm_update_targets: >-
+              {{
+                (extra_packages_npm_outdated.keys() | list)
+                | difference(extra_packages_npm_exempt)
+              }}
+
+        - name: Report npm global package status in check mode
+          ansible.builtin.debug:
+            msg: >-
+              [check mode] npm outdated global packages: {{ extra_packages_npm_outdated.keys() | list }};
+              configured packages: {{ maint_npm_packages }};
+              update_all_global={{ maint_npm_update_all_global | bool }};
+              exempt={{ extra_packages_npm_exempt }};
+              planned global updates={{ extra_packages_npm_update_targets }}.
+          when: ansible_check_mode
+
+        - name: Install or update explicitly configured global npm packages
+          ansible.builtin.command:
+            argv:
+              - npm
+              - install
+              - -g
+              - >-
+                {%- set pkg_name = item.name if (item is mapping) else item -%}
+                {%- set pkg_ver = (item.version | default('') | string | trim) if (item is mapping) else '' -%}
+                {%- if pkg_ver | length > 0 -%}
+                  {{ pkg_name ~ '@' ~ pkg_ver }}
+                {%- elif '@' in (pkg_name[1:] if pkg_name.startswith('@') else pkg_name) -%}
+                  {{ pkg_name }}
+                {%- else -%}
+                  {{ pkg_name ~ '@latest' }}
+                {%- endif -%}
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ maint_npm_packages }}"
+          loop_control:
+            label: "{{ item.name if (item is mapping) else item }}"
+          register: extra_packages_npm_install_res
+          changed_when: >-
+            'added ' in (extra_packages_npm_install_res.stdout | default(''))
+            or 'changed ' in (extra_packages_npm_install_res.stdout | default(''))
+            or 'removed ' in (extra_packages_npm_install_res.stdout | default(''))
+          become: >-
+            {{
+              (item.become | default(false) | bool)
+              or (
+                ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                != (ansible_user | default(ansible_user_id) | string)
+              )
+            }}
+          become_user: >-
+            {{
+              (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+              if (
+                not (item.become | default(false) | bool)
+                and (
+                  ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                  != (ansible_user | default(ansible_user_id) | string)
+                )
+              )
+              else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+            }}
+          when:
+            - not ansible_check_mode
+            - maint_npm_packages | length > 0
+
+        - name: Update all outdated global npm packages when no exemptions apply
+          ansible.builtin.command:
+            argv:
+              - npm
+              - update
+              - -g
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_npm_update_all_res
+          changed_when: >-
+            'added ' in (extra_packages_npm_update_all_res.stdout | default(''))
+            or 'changed ' in (extra_packages_npm_update_all_res.stdout | default(''))
+            or 'removed ' in (extra_packages_npm_update_all_res.stdout | default(''))
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_npm_update_all_global | bool
+            - extra_packages_npm_exempt | length == 0
+            - extra_packages_npm_update_targets | length > 0
+
+        - name: Update non-exempt outdated global npm packages individually
+          ansible.builtin.command:
+            argv:
+              - npm
+              - update
+              - -g
+              - "{{ item }}"
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ extra_packages_npm_update_targets }}"
+          register: extra_packages_npm_update_filtered_res
+          changed_when: >-
+            'added ' in (extra_packages_npm_update_filtered_res.stdout | default(''))
+            or 'changed ' in (extra_packages_npm_update_filtered_res.stdout | default(''))
+            or 'removed ' in (extra_packages_npm_update_filtered_res.stdout | default(''))
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_npm_update_all_global | bool
+            - extra_packages_npm_exempt | length > 0
+            - extra_packages_npm_update_targets | length > 0
+
+# --- pnpm ---
+- name: Manage global pnpm packages
+  when: maint_pnpm_packages | length > 0
+  block:
+    - name: Check whether pnpm binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - pnpm
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_pnpm_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when pnpm is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: pnpm binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping pnpm global package maintenance.
+      when:
+        - extra_packages_pnpm_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when pnpm is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          pnpm binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_pnpm_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Report pnpm updates skipped in check mode
+      ansible.builtin.debug:
+        msg: "[check mode] Skipping pnpm global updates for packages: {{ maint_pnpm_packages }}."
+      when:
+        - extra_packages_pnpm_bin.rc == 0
+        - ansible_check_mode
+
+    - name: Install or update configured global pnpm packages
+      ansible.builtin.command:
+        argv:
+          - pnpm
+          - add
+          - -g
+          - >-
+            {%- set pkg_name = item.name if (item is mapping) else item -%}
+            {%- set pkg_ver = (item.version | default('') | string | trim) if (item is mapping) else '' -%}
+            {%- if pkg_ver | length > 0 -%}
+              {{ pkg_name ~ '@' ~ pkg_ver }}
+            {%- elif '@' in (pkg_name[1:] if pkg_name.startswith('@') else pkg_name) -%}
+              {{ pkg_name }}
+            {%- else -%}
+              {{ pkg_name ~ '@latest' }}
+            {%- endif -%}
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      loop: "{{ maint_pnpm_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+      register: extra_packages_pnpm_res
+      changed_when: >-
+        'Already up to date' not in (extra_packages_pnpm_res.stdout | default(''))
+        and (extra_packages_pnpm_res.stdout | default('') | trim | length > 0)
+      become: >-
+        {{
+          (item.become | default(false) | bool)
+          or (
+            ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          )
+        }}
+      become_user: >-
+        {{
+          (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+          if (
+            not (item.become | default(false) | bool)
+            and (
+              ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+              != (ansible_user | default(ansible_user_id) | string)
+            )
+          )
+          else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+        }}
+      when:
+        - extra_packages_pnpm_bin.rc == 0
+        - not ansible_check_mode
+
+# --- yarn ---
+- name: Manage global yarn packages
+  when: maint_yarn_packages | length > 0
+  block:
+    - name: Check whether yarn binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - yarn
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_yarn_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when yarn is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: yarn binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping yarn global package maintenance.
+      when:
+        - extra_packages_yarn_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when yarn is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          yarn binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_yarn_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Report yarn updates skipped in check mode
+      ansible.builtin.debug:
+        msg: "[check mode] Skipping yarn global updates for packages: {{ maint_yarn_packages }}."
+      when:
+        - extra_packages_yarn_bin.rc == 0
+        - ansible_check_mode
+
+    - name: Install or update configured global yarn packages
+      ansible.builtin.command:
+        argv:
+          - yarn
+          - global
+          - add
+          - >-
+            {%- set pkg_name = item.name if (item is mapping) else item -%}
+            {%- set pkg_ver = (item.version | default('') | string | trim) if (item is mapping) else '' -%}
+            {%- if pkg_ver | length > 0 -%}
+              {{ pkg_name ~ '@' ~ pkg_ver }}
+            {%- elif '@' in (pkg_name[1:] if pkg_name.startswith('@') else pkg_name) -%}
+              {{ pkg_name }}
+            {%- else -%}
+              {{ pkg_name ~ '@latest' }}
+            {%- endif -%}
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      loop: "{{ maint_yarn_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+      register: extra_packages_yarn_res
+      changed_when: >-
+        'Already up-to-date' not in (extra_packages_yarn_res.stdout | default(''))
+        and (extra_packages_yarn_res.stdout | default('') | trim | length > 0)
+      become: >-
+        {{
+          (item.become | default(false) | bool)
+          or (
+            ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          )
+        }}
+      become_user: >-
+        {{
+          (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+          if (
+            not (item.become | default(false) | bool)
+            and (
+              ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+              != (ansible_user | default(ansible_user_id) | string)
+            )
+          )
+          else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+        }}
+      when:
+        - extra_packages_yarn_bin.rc == 0
+        - not ansible_check_mode
+
+# --- bun ---
+- name: Manage global bun packages
+  when: maint_bun_packages | length > 0
+  block:
+    - name: Check whether bun binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - bun
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_bun_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when bun is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: bun binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping bun global package maintenance.
+      when:
+        - extra_packages_bun_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when bun is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          bun binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_bun_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Report bun updates skipped in check mode
+      ansible.builtin.debug:
+        msg: "[check mode] Skipping bun global updates for packages: {{ maint_bun_packages }}."
+      when:
+        - extra_packages_bun_bin.rc == 0
+        - ansible_check_mode
+
+    - name: Install or update configured global bun packages
+      ansible.builtin.command:
+        argv:
+          - bun
+          - add
+          - -g
+          - >-
+            {%- set pkg_name = item.name if (item is mapping) else item -%}
+            {%- set pkg_ver = (item.version | default('') | string | trim) if (item is mapping) else '' -%}
+            {%- if pkg_ver | length > 0 -%}
+              {{ pkg_name ~ '@' ~ pkg_ver }}
+            {%- elif '@' in (pkg_name[1:] if pkg_name.startswith('@') else pkg_name) -%}
+              {{ pkg_name }}
+            {%- else -%}
+              {{ pkg_name ~ '@latest' }}
+            {%- endif -%}
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      loop: "{{ maint_bun_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+      register: extra_packages_bun_res
+      changed_when: >-
+        'No changes' not in (extra_packages_bun_res.stdout | default(''))
+        and 'installed' in (extra_packages_bun_res.stdout | default(''))
+      become: >-
+        {{
+          (item.become | default(false) | bool)
+          or (
+            ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          )
+        }}
+      become_user: >-
+        {{
+          (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+          if (
+            not (item.become | default(false) | bool)
+            and (
+              ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+              != (ansible_user | default(ansible_user_id) | string)
+            )
+          )
+          else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+        }}
+      when:
+        - extra_packages_bun_bin.rc == 0
+        - not ansible_check_mode

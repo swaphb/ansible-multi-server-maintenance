@@ -1,0 +1,18 @@
+# openSUSE Leap / Tumbleweed / SLES group defaults.
+# Copy to group_vars/suse.yml (gitignored) to customize.
+
+maint_distro_profile: suse
+ansible_user: opensuse
+
+# Allow `zypper dup` instead of `zypper up` on rolling openSUSE Tumbleweed hosts
+maint_suse_allow_dup: false
+
+# Automatically manage zypper locks for maint_os_exempt_packages
+maint_suse_manage_locks: false
+
+# Optional cleanup toggles (opt-in)
+maint_cleanup_pkg_cache: false
+
+# Services asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - sshd

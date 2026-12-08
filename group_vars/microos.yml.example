@@ -1,0 +1,15 @@
+# openSUSE MicroOS group defaults (immutable Btrfs transactional OS).
+# Copy to group_vars/microos.yml (gitignored) to customize.
+
+maint_distro_profile: microos
+ansible_user: root
+
+# Stage next Btrfs snapshot via `transactional-update --non-interactive` (opt-in)
+maint_stage_update: false
+
+# Patching mode for transactional-update: security (`patch`) | all (`up`)
+maint_patch_mode: security
+
+# Systemd units asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - sshd

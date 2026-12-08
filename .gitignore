@@ -1,0 +1,37 @@
+# Real inventories and host/group variables (commit *.example templates only)
+inventory/hosts.yml
+inventory/*.yml
+!inventory/*.yml.example
+inventory/*.yaml
+!inventory/*.yaml.example
+
+group_vars/*.yml
+!group_vars/*.yml.example
+group_vars/*.yaml
+!group_vars/*.yaml.example
+
+host_vars/*.yml
+!host_vars/*.yml.example
+host_vars/*.yaml
+!host_vars/*.yaml.example
+!host_vars/.gitkeep
+
+# Secrets and vault password files
+.vault_pass*
+
+# Ansible artifacts
+*.retry
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.molecule/
+
+# Nix build results & generated reports
+result
+result-*
+reports/
+
+# OS metadata
+.DS_Store

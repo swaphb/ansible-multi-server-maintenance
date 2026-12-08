@@ -1,0 +1,32 @@
+# macOS / Homebrew group defaults.
+# Copy to group_vars/macos.yml (gitignored) to customize.
+
+maint_distro_profile: macos
+ansible_user: admin
+ansible_become: false
+
+# `softwareupdate --list` runs read-only by default; staging macOS OS updates is opt-in
+maint_macos_stage_softwareupdate: false
+
+# Opt macOS hosts into read-only Homebrew inspection (`brew outdated --json=v2`).
+# Action toggles below remain false by default until explicitly enabled.
+maint_homebrew_enabled: true
+maint_homebrew_fail_if_missing: false
+# maint_homebrew_bin: /opt/homebrew/bin/brew
+# maint_homebrew_user: admin
+
+# Independent Homebrew action toggles (all default to false)
+maint_homebrew_update_self: false
+maint_homebrew_upgrade_formulae: false
+maint_homebrew_formulae: []
+maint_homebrew_exempt_formulae: []
+
+maint_homebrew_upgrade_casks: false
+maint_homebrew_casks: []
+maint_homebrew_exempt_casks: []
+maint_homebrew_cask_greedy: false
+
+maint_homebrew_cleanup: false
+maint_homebrew_prune_days: 14
+maint_homebrew_autoremove: false
+maint_homebrew_doctor_check: false

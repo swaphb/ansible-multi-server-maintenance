@@ -1,0 +1,22 @@
+# Flatcar Container Linux group defaults (immutable OS).
+# Copy to group_vars/flatcar.yml (gitignored) to customize.
+
+maint_distro_profile: flatcar
+ansible_user: core
+
+# Base Flatcar does not ship python3 by default.
+# Point to a portable Python/PyPy binary if installed, or set maint_raw_mode: true
+# for raw-capable preflight and update_engine_client staging.
+# ansible_python_interpreter: /opt/bin/python
+maint_raw_mode: false
+
+# Immutable OS update staging via `update_engine_client -check_for_update` (opt-in)
+maint_stage_update: false
+
+# Optional safe dangling Docker image/build-cache prune (never prunes volumes)
+maint_container_prune_enabled: false
+
+# Systemd units asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - update-engine
+  - docker

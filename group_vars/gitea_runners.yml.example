@@ -1,0 +1,24 @@
+# Optional Gitea Actions runner group defaults.
+# Copy to group_vars/gitea_runners.yml (gitignored) to customize.
+# Never stores, reads, or logs /var/lib/gitea-runner/runner.env or registration tokens.
+
+# Declare that hosts in this group run a Gitea Actions runner (read-only alone)
+maint_gitea_runner_enabled: true
+
+# Opt-in toggles for controlled runner maintenance and digest-pinned image updates
+maint_gitea_runner_maintenance: false
+maint_gitea_runner_update_image: false
+
+# Runner image reference MUST be digest-pinned (name@sha256:<64 hex>); mutable tags are refused
+# maint_gitea_runner_image: "docker.io/gitea/act_runner@sha256:REPLACE_WITH_64_HEX_DIGEST"
+
+# Managed systemd unit and Docker container names
+maint_gitea_runner_service: gitea-runner
+maint_gitea_runner_container: gitea-runner
+
+# Operator-supplied drain/resume commands (executed with no_log: true).
+# Restarting or rebooting a runner without a drain command requires
+# maint_gitea_runner_allow_undrained: true.
+maint_gitea_runner_allow_undrained: false
+# maint_gitea_runner_drain_command: "/usr/local/bin/gitea-runner-drain"
+# maint_gitea_runner_resume_command: "/usr/local/bin/gitea-runner-resume"

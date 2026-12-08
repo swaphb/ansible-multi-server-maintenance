@@ -1,0 +1,37 @@
+---
+galaxy_info:
+  role_name: reboot_and_verify
+  author: server-maintenance
+  description: >-
+    Gated, control-node-aware rolling host reboots with drain/resume hooks
+    and read-only post-maintenance health, service, container, and config-drift
+    verification using ansible.builtin modules only.
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+    - name: Ubuntu
+      versions:
+        - all
+    - name: EL
+      versions:
+        - all
+    - name: Fedora
+      versions:
+        - all
+    - name: opensuse
+      versions:
+        - all
+    - name: ArchLinux
+      versions:
+        - all
+    - name: Alpine
+      versions:
+        - all
+    - name: MacOSX
+      versions:
+        - all
+
+dependencies: []

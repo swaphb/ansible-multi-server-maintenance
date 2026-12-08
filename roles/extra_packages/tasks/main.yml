@@ -1,0 +1,93 @@
+---
+- name: Run extra package manager maintenance when enabled
+  when: maint_extra_packages_enabled | bool
+  block:
+    - name: Validate extra_packages missing manager action
+      ansible.builtin.assert:
+        that:
+          - maint_extra_pkg_missing_manager_action in ['warn', 'fail']
+        fail_msg: >-
+          maint_extra_pkg_missing_manager_action must be 'warn' or 'fail',
+          got '{{ maint_extra_pkg_missing_manager_action }}'.
+
+    - name: Resolve home directory for extra package manager user
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts['python']['executable'] | default('python3') }}"
+          - -c
+          - "import os, pwd, sys; u = sys.argv[1]; print(pwd.getpwnam(u).pw_dir if u else os.path.expanduser('~'))"
+          - "{{ maint_extra_pkg_user | default('') }}"
+      register: extra_packages_user_home_res
+      check_mode: false
+      changed_when: false
+      become: false
+
+    - name: Compute effective user-space PATH and privilege flags
+      ansible.builtin.set_fact:
+        extra_packages_user_home: "{{ extra_packages_user_home_res.stdout | trim }}"
+        extra_packages_default_become: >-
+          {{
+            (maint_extra_pkg_user | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          }}
+        extra_packages_effective_path: >-
+          {%- set home = extra_packages_user_home_res.stdout | trim -%}
+          {%- set parts = [] -%}
+          {%- for entry in (maint_extra_pkg_path | string).split(':') -%}
+            {%- if entry == '~' -%}
+              {%- set _ = parts.append(home) -%}
+            {%- elif entry.startswith('~/') -%}
+              {%- set _ = parts.append(home ~ entry[1:]) -%}
+            {%- elif entry | length > 0 -%}
+              {%- set _ = parts.append(entry) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for fallback in ['/usr/local/bin', '/usr/bin', '/bin'] -%}
+            {%- if fallback not in parts -%}
+              {%- set _ = parts.append(fallback) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ parts | join(':') }}
+
+    - name: Maintain Node.js global packages
+      ansible.builtin.include_tasks: managers/node.yml
+      when: >-
+        (maint_npm_packages | length > 0)
+        or (maint_npm_update_all_global | bool)
+        or (maint_pnpm_packages | length > 0)
+        or (maint_yarn_packages | length > 0)
+        or (maint_bun_packages | length > 0)
+
+    - name: Maintain Python extra packages (uv, pipx, pip)
+      ansible.builtin.include_tasks: managers/python.yml
+      when: >-
+        (maint_uv_tools | length > 0)
+        or (maint_uv_upgrade_all_tools | bool)
+        or (maint_uv_self_update | bool)
+        or (maint_pipx_packages | length > 0)
+        or (maint_pipx_upgrade_all | bool)
+        or (maint_pip_packages | length > 0)
+
+    - name: Maintain Cargo packages
+      ansible.builtin.include_tasks: managers/cargo.yml
+      when: maint_cargo_packages | length > 0
+
+    - name: Maintain Go packages
+      ansible.builtin.include_tasks: managers/go.yml
+      when: maint_go_packages | length > 0
+
+    - name: Maintain Ruby gem packages
+      ansible.builtin.include_tasks: managers/gem.yml
+      when: maint_gem_packages | length > 0
+
+    - name: Maintain Flatpak packages
+      ansible.builtin.include_tasks: managers/flatpak.yml
+      when: maint_flatpak_enabled | bool
+
+    - name: Maintain Snap packages
+      ansible.builtin.include_tasks: managers/snap.yml
+      when: maint_snap_enabled | bool
+
+    - name: Run custom argv updaters
+      ansible.builtin.include_tasks: managers/custom.yml
+      when: maint_custom_updaters | length > 0

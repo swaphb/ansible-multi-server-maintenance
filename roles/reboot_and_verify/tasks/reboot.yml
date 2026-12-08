@@ -1,0 +1,502 @@
+---
+- name: Require explicit maint_reboot=true opt-in before rebooting
+  ansible.builtin.assert:
+    that:
+      - maint_reboot | default(false) | bool
+    fail_msg: >-
+      Refusing to reboot {{ inventory_hostname }}: maint_reboot must be
+      explicitly set to true (for example -e maint_reboot=true).
+  changed_when: false
+
+- name: Validate maint_control_node_reboot_policy value
+  ansible.builtin.assert:
+    that:
+      - maint_control_node_reboot_policy in ['defer', 'schedule', 'fail']
+    fail_msg: >-
+      Invalid maint_control_node_reboot_policy '{{ maint_control_node_reboot_policy }}'.
+      Allowed values: defer, schedule, fail.
+  changed_when: false
+
+- name: Mark wave reboot execution started on host
+  ansible.builtin.set_fact:
+    maint_wave_started: true
+    maint_wave_succeeded: false
+    maint_reboot_skipped: false
+    maint_host_rebooted: false
+
+- name: Abort reboot if any upstream dependency failed earlier in this run
+  ansible.builtin.assert:
+    that:
+      - >-
+        (
+          maint_resolved_depends_on | default([])
+          | select('in', hostvars)
+          | map('extract', hostvars)
+          | selectattr('maint_wave_started', 'defined')
+          | selectattr('maint_wave_started', 'equalto', true)
+          | rejectattr('maint_wave_succeeded', 'equalto', true)
+          | list | length
+        ) == 0
+      - >-
+        (
+          maint_resolved_depends_on | default([])
+          | select('in', hostvars)
+          | map('extract', hostvars)
+          | selectattr('maint_host_failed', 'defined')
+          | selectattr('maint_host_failed', 'equalto', true)
+          | list | length
+        ) == 0
+    fail_msg: >-
+      Aborting reboot on {{ inventory_hostname }} because an upstream dependency
+      in {{ maint_resolved_depends_on | default([]) }} failed earlier in this run.
+  changed_when: false
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | length) > 0
+
+# ---------------------------------------------------------------------------
+# Live re-check of reboot_required (prevents double-rebooting guests whose
+# hypervisor already rebooted in an earlier wave)
+# ---------------------------------------------------------------------------
+- name: Re-check Flatcar update_engine_client status live (raw mode)
+  ansible.builtin.raw: update_engine_client -status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_rb_live_flatcar_raw
+  when:
+    - maint_raw_mode | default(false) | bool
+    - (maint_effective_distro | default('')) == 'flatcar'
+
+- name: Re-check reboot-required status live on target host
+  when: not (maint_raw_mode | default(false) | bool)
+  block:
+    - name: Refresh minimal kernel fact for live reboot re-check
+      ansible.builtin.setup:
+        gather_subset:
+          - "min"
+      check_mode: false
+      register: _maint_rb_live_setup
+
+    - name: Live check /var/run/reboot-required on Debian
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      check_mode: false
+      register: _maint_rb_live_deb_stat
+      when: (maint_effective_distro | default('')) == 'debian'
+
+    - name: Live check needrestart kernel status on Debian (non-LXC)
+      ansible.builtin.command:
+        argv:
+          - needrestart
+          - -b
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_deb_nr
+      when:
+        - (maint_effective_distro | default('')) == 'debian'
+        - not (maint_effective_is_lxc | default(false) | bool)
+
+    - name: Live check needs-restarting -r on RedHat
+      ansible.builtin.command:
+        argv:
+          - needs-restarting
+          - -r
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_rh
+      when: (maint_effective_distro | default('')) == 'redhat'
+
+    - name: Live check zypper needs-rebooting on SUSE
+      ansible.builtin.command:
+        argv:
+          - zypper
+          - needs-rebooting
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_suse
+      when: (maint_effective_distro | default('')) == 'suse'
+
+    - name: Live check running kernel modules on Arch Linux (non-LXC)
+      ansible.builtin.stat:
+        path: "/usr/lib/modules/{{ _maint_rb_live_setup.ansible_facts.kernel | default(maint_kernel_version | default('')) }}"
+      check_mode: false
+      register: _maint_rb_live_arch
+      when:
+        - (maint_effective_distro | default('')) == 'arch'
+        - not (maint_effective_is_lxc | default(false) | bool)
+
+    - name: Live check running kernel modules on Alpine Linux (non-LXC)
+      ansible.builtin.stat:
+        path: "/lib/modules/{{ _maint_rb_live_setup.ansible_facts.kernel | default(maint_kernel_version | default('')) }}"
+      check_mode: false
+      register: _maint_rb_live_alpine
+      when:
+        - (maint_effective_distro | default('')) == 'alpine'
+        - not (maint_effective_is_lxc | default(false) | bool)
+
+    - name: Live check Flatcar update_engine_client status
+      ansible.builtin.command:
+        argv:
+          - update_engine_client
+          - -status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_flatcar
+      when: (maint_effective_distro | default('')) == 'flatcar'
+
+    - name: Live check Fedora CoreOS rpm-ostree status
+      ansible.builtin.command:
+        argv:
+          - rpm-ostree
+          - status
+          - --json
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_coreos
+      when: (maint_effective_distro | default('')) == 'fedora_coreos'
+
+    - name: Live check openSUSE MicroOS transactional-update status
+      ansible.builtin.command:
+        argv:
+          - transactional-update
+          - status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_microos
+      when: (maint_effective_distro | default('')) == 'microos'
+
+    - name: Live check macOS softwareupdate restart status
+      ansible.builtin.command:
+        argv:
+          - softwareupdate
+          - --list
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_rb_live_macos
+      when: (maint_effective_distro | default('')) == 'macos'
+
+- name: Update maint_reboot_required from live re-check
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {%- set d = maint_effective_distro | default('') -%}
+      {%- if maint_raw_mode | default(false) | bool and d == 'flatcar' -%}
+        {{ 'UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_rb_live_flatcar_raw.stdout | default('')) }}
+      {%- elif d == 'debian' -%}
+        {%- set is_lxc = maint_effective_is_lxc | default(false) | bool -%}
+        {%- set nr_ksta = (not is_lxc) and ('NEEDRESTART-KSTA: 3' in (_maint_rb_live_deb_nr.stdout | default(''))) -%}
+        {{ (_maint_rb_live_deb_stat.stat.exists | default(false)) or nr_ksta }}
+      {%- elif d == 'redhat' -%}
+        {{ (_maint_rb_live_rh.rc | default(0)) == 1 }}
+      {%- elif d == 'suse' -%}
+        {{ (_maint_rb_live_suse.rc | default(0)) == 102 }}
+      {%- elif d == 'arch' -%}
+        {{ (not (maint_effective_is_lxc | default(false) | bool)) and (not (_maint_rb_live_arch.stat.exists | default(true))) }}
+      {%- elif d == 'alpine' -%}
+        {{ (not (maint_effective_is_lxc | default(false) | bool)) and (not (_maint_rb_live_alpine.stat.exists | default(true))) }}
+      {%- elif d == 'flatcar' -%}
+        {{ 'UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_rb_live_flatcar.stdout | default('')) }}
+      {%- elif d == 'fedora_coreos' -%}
+        {%- set coreos_ok = ((_maint_rb_live_coreos.rc | default(1)) == 0)
+            and ((_maint_rb_live_coreos.stdout | default('') | trim | length) > 0) -%}
+        {%- set parsed = (_maint_rb_live_coreos.stdout | from_json) if coreos_ok else {} -%}
+        {%- set deps = parsed.get('deployments', []) -%}
+        {{ (deps | length > 1) and (not (deps[0].get('booted', true) | bool)) }}
+      {%- elif d == 'microos' -%}
+        {%- set out = _maint_rb_live_microos.stdout | default('') | lower -%}
+        {{ ('reboot' in out) or ('pending' in out) }}
+      {%- elif d == 'macos' -%}
+        {{ 'Restart: Recommended' in ((_maint_rb_live_macos.stdout | default('')) ~ '\n' ~ (_maint_rb_live_macos.stderr | default(''))) }}
+      {%- else -%}
+        {{ maint_reboot_required | default(false) | bool }}
+      {%- endif -%}
+
+- name: Normalize live maint_reboot_required to strict boolean
+  ansible.builtin.set_fact:
+    maint_reboot_required: "{{ maint_reboot_required | bool }}"
+
+# ---------------------------------------------------------------------------
+# Guard 1: Skip duplicate guest reboot if hosting hypervisor already rebooted
+# ---------------------------------------------------------------------------
+- name: Check whether hosting hypervisor already rebooted earlier in this run
+  ansible.builtin.set_fact:
+    _maint_hv_already_rebooted: >-
+      {{
+        (maint_resolved_hypervisor | default('') | length > 0)
+        and (hostvars.get(maint_resolved_hypervisor, {}).get('maint_host_rebooted', false) | bool)
+      }}
+
+- name: Skip duplicate guest reboot when hypervisor reboot already satisfied reboot requirement
+  ansible.builtin.set_fact:
+    maint_reboot_skipped: true
+    maint_reboot_skipped_reason: "hypervisor_already_rebooted"
+  when:
+    - _maint_hv_already_rebooted | bool
+    - not (maint_reboot_required | bool)
+    - not (maint_allow_unneeded_reboot | default(false) | bool)
+
+- name: Report skipped duplicate guest reboot
+  ansible.builtin.debug:
+    msg: >-
+      Skipping reboot on guest {{ inventory_hostname }}: hosting hypervisor
+      '{{ maint_resolved_hypervisor }}' already rebooted in an earlier wave and
+      guest no longer reports reboot required.
+  when:
+    - maint_reboot_skipped | bool
+    - (maint_reboot_skipped_reason | default('')) == 'hypervisor_already_rebooted'
+
+# ---------------------------------------------------------------------------
+# Guard 2: Refuse unneeded reboot unless explicitly overridden
+# ---------------------------------------------------------------------------
+- name: Enforce reboot-needed gate unless maint_allow_unneeded_reboot is set
+  ansible.builtin.assert:
+    that:
+      - (maint_reboot_required | bool) or (maint_allow_unneeded_reboot | default(false) | bool)
+    fail_msg: >-
+      Refusing reboot on {{ inventory_hostname }}: OS does not report a reboot
+      required or staged immutable update. Pass -e maint_allow_unneeded_reboot=true
+      to force a reboot anyway.
+  changed_when: false
+  when:
+    - not (maint_reboot_skipped | bool)
+    - maint_require_reboot_needed | default(true) | bool
+
+# ---------------------------------------------------------------------------
+# Guard 3: LXC container reboot guard
+# ---------------------------------------------------------------------------
+- name: Skip reboot on LXC container unless maint_allow_lxc_reboot is enabled
+  ansible.builtin.set_fact:
+    maint_reboot_skipped: true
+    maint_reboot_skipped_reason: "lxc_reboot_guard"
+  when:
+    - not (maint_reboot_skipped | bool)
+    - maint_effective_is_lxc | default(false) | bool
+    - not (maint_allow_lxc_reboot | default(false) | bool)
+
+- name: Report skipped LXC container reboot
+  ansible.builtin.debug:
+    msg: >-
+      Skipping reboot on LXC container {{ inventory_hostname }} (shares host
+      kernel). Pass -e maint_allow_lxc_reboot=true to explicitly reboot LXC hosts.
+  when:
+    - maint_reboot_skipped | bool
+    - (maint_reboot_skipped_reason | default('')) == 'lxc_reboot_guard'
+
+# ---------------------------------------------------------------------------
+# Guard 4: Blast-radius dependency disruption acknowledgement
+# ---------------------------------------------------------------------------
+- name: Require explicit disruption acknowledgement before rebooting host with dependents
+  ansible.builtin.assert:
+    that:
+      - maint_allow_dependency_disruption | default(false) | bool
+    fail_msg: >-
+      Refusing to reboot {{ inventory_hostname }}: the following downstream
+      hosts depend on it: {{ maint_resolved_dependents | join(', ') }}.
+      Review the blast radius and pass -e maint_allow_dependency_disruption=true
+      to authorize this reboot.
+  changed_when: false
+  when:
+    - not (maint_reboot_skipped | bool)
+    - maint_require_dependency_ack | default(true) | bool
+    - (maint_resolved_dependents | default([]) | length) > 0
+
+# ---------------------------------------------------------------------------
+# Guard 5: Gitea runner undrained reboot guard
+# ---------------------------------------------------------------------------
+- name: Enforce Gitea runner drain command or explicit undrained acknowledgement
+  ansible.builtin.assert:
+    that:
+      - >-
+        ((maint_gitea_runner_drain_command | default('') | length) > 0)
+        or ((maint_drain_command | default('') | length) > 0)
+        or (maint_gitea_runner_allow_undrained | default(false) | bool)
+    fail_msg: >-
+      Refusing to reboot Gitea runner host {{ inventory_hostname }} without a
+      drain command. Configure maint_gitea_runner_drain_command or
+      maint_drain_command, or pass -e maint_gitea_runner_allow_undrained=true.
+  changed_when: false
+  when:
+    - not (maint_reboot_skipped | bool)
+    - maint_gitea_runner_enabled | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# Guard 6: Control-node & control-node hosting hypervisor protection
+# NEVER run synchronous ansible.builtin.reboot on the control node or its host!
+# ---------------------------------------------------------------------------
+- name: Evaluate control-node reboot protection
+  ansible.builtin.set_fact:
+    _maint_control_protected: >-
+      {{
+        (maint_detected_control_node | default(false) | bool)
+        or (maint_is_control_node_ancestor | default(false) | bool)
+      }}
+
+- name: Fail reboot on control node or its hosting hypervisor when policy is fail
+  ansible.builtin.fail:
+    msg: >-
+      Control-node reboot policy 'fail' aborted reboot on {{ inventory_hostname }}
+      (control_node={{ maint_detected_control_node | default(false) }},
+      control_ancestor={{ maint_is_control_node_ancestor | default(false) }}).
+  when:
+    - not (maint_reboot_skipped | bool)
+    - _maint_control_protected | bool
+    - maint_control_node_reboot_policy == 'fail'
+
+- name: Defer reboot on control node or its hosting hypervisor when policy is defer
+  when:
+    - not (maint_reboot_skipped | bool)
+    - _maint_control_protected | bool
+    - maint_control_node_reboot_policy == 'defer'
+  block:
+    - name: Mark control-node reboot deferred
+      ansible.builtin.set_fact:
+        maint_reboot_skipped: true
+        maint_reboot_deferred: true
+        maint_reboot_skipped_reason: "control_node_deferred"
+
+    - name: Print prominent manual reboot instructions for control node
+      ansible.builtin.debug:
+        msg:
+          - "======================================================================"
+          - "CONTROL-NODE REBOOT DEFERRED: {{ inventory_hostname }}"
+          - "Role: {{ 'Ansible control node' if (maint_detected_control_node | default(false) | bool) else 'Hosting hypervisor of Ansible control node' }}"
+          - "All other hosts have completed maintenance. Reboot {{ inventory_hostname }} manually after Ansible exits."
+          - "======================================================================"
+
+- name: Schedule detached delayed reboot on control node when policy is schedule
+  when:
+    - not (maint_reboot_skipped | bool)
+    - _maint_control_protected | bool
+    - maint_control_node_reboot_policy == 'schedule'
+  block:
+    - name: Run pre-reboot drain hook before scheduling control-node reboot
+      ansible.builtin.command:
+        argv: >-
+          {{
+            maint_drain_command
+            if (maint_drain_command is sequence and maint_drain_command is not string)
+            else (maint_drain_command | split)
+          }}
+      no_log: true
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - (maint_drain_command | default('') | length) > 0
+
+    - name: Schedule detached delayed reboot via shutdown -r without blocking Ansible
+      ansible.builtin.command:
+        argv:
+          - shutdown
+          - -r
+          - "+{{ maint_control_node_reboot_delay_minutes | int }}"
+          - "Ansible scheduled maintenance reboot"
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Mark control-node reboot scheduled
+      ansible.builtin.set_fact:
+        maint_reboot_skipped: true
+        maint_reboot_scheduled: true
+        maint_reboot_skipped_reason: "control_node_scheduled"
+
+    - name: Print prominent scheduled reboot notice for control node
+      ansible.builtin.debug:
+        msg:
+          - "======================================================================"
+          - "CONTROL-NODE DETACHED REBOOT SCHEDULED: {{ inventory_hostname }}"
+          - "Scheduled delay: +{{ maint_control_node_reboot_delay_minutes | int }} minute(s) (check_mode={{ ansible_check_mode }})"
+          - "Ansible will now exit cleanly before the reboot begins."
+          - "======================================================================"
+
+# ---------------------------------------------------------------------------
+# Normal remote host reboot: drain -> reboot -> verify -> resume
+# ---------------------------------------------------------------------------
+- name: Execute drain, reboot, verification, and resume on normal target host
+  when: not (maint_reboot_skipped | bool)
+  block:
+    - name: Run generic pre-reboot drain command
+      ansible.builtin.command:
+        argv: >-
+          {{
+            maint_drain_command
+            if (maint_drain_command is sequence and maint_drain_command is not string)
+            else (maint_drain_command | split)
+          }}
+      no_log: true
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - (maint_drain_command | default('') | length) > 0
+
+    - name: Run Gitea runner pre-reboot drain command
+      ansible.builtin.command:
+        argv: >-
+          {{
+            maint_gitea_runner_drain_command
+            if (maint_gitea_runner_drain_command is sequence and maint_gitea_runner_drain_command is not string)
+            else (maint_gitea_runner_drain_command | split)
+          }}
+      no_log: true
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - maint_gitea_runner_enabled | default(false) | bool
+        - (maint_gitea_runner_drain_command | default('') | length) > 0
+
+    - name: Reboot target host and wait for SSH readiness
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ maint_reboot_timeout | int }}"
+        msg: "Controlled maintenance reboot initiated by Ansible"
+
+    - name: Record successful reboot execution on host
+      ansible.builtin.set_fact:
+        maint_host_rebooted: "{{ not ansible_check_mode }}"
+
+    - name: Run post-boot verification before resuming workloads
+      ansible.builtin.include_tasks: verify.yml
+
+    - name: Run Gitea runner post-verification resume command
+      ansible.builtin.command:
+        argv: >-
+          {{
+            maint_gitea_runner_resume_command
+            if (maint_gitea_runner_resume_command is sequence and maint_gitea_runner_resume_command is not string)
+            else (maint_gitea_runner_resume_command | split)
+          }}
+      no_log: true
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - maint_gitea_runner_enabled | default(false) | bool
+        - (maint_gitea_runner_resume_command | default('') | length) > 0
+
+    - name: Run generic post-verification resume command
+      ansible.builtin.command:
+        argv: >-
+          {{
+            maint_resume_command
+            if (maint_resume_command is sequence and maint_resume_command is not string)
+            else (maint_resume_command | split)
+          }}
+      no_log: true
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - (maint_resume_command | default('') | length) > 0
+
+- name: Run verification on host when duplicate guest reboot was safely skipped
+  ansible.builtin.include_tasks: verify.yml
+  when:
+    - maint_reboot_skipped | bool
+    - (maint_reboot_skipped_reason | default('')) == 'hypervisor_already_rebooted'
+
+- name: Mark wave reboot execution succeeded on host
+  ansible.builtin.set_fact:
+    maint_wave_succeeded: true

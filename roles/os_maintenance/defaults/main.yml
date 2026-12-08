@@ -1,0 +1,53 @@
+---
+# Master OS patching / immutable staging toggles (safe-by-default)
+maint_apply_updates: false
+maint_stage_update: false
+maint_patch_mode: security
+maint_raw_mode: false
+maint_reboot: false
+
+# Package exemptions and distro-specific patching options
+maint_os_exempt_packages: []
+maint_apt_dist_upgrade: false
+maint_apt_manage_holds: true
+maint_apt_lock_timeout: 300
+maint_dnf_retries: 3
+maint_dnf_delay: 10
+maint_dnf_rpm_verify: false
+maint_suse_allow_dup: false
+maint_suse_manage_locks: true
+maint_arch_allow_full_upgrade: false
+maint_alpine_allow_full_upgrade: false
+maint_macos_stage_updates: false
+
+# Optional pre/post patch operator hooks (run with no_log: true)
+maint_pre_patch_hook: ""
+maint_post_patch_hook: ""
+
+# Policy-driven stale service restarts
+maint_service_restart_policy: report
+maint_service_restart_allow: []
+maint_service_restart_exclude:
+  - "dbus*"
+  - "systemd-*"
+  - "networking*"
+  - "NetworkManager*"
+  - "sshd*"
+  - "ssh*"
+  - "docker*"
+  - "containerd*"
+  - "podman*"
+  - "postgresql*"
+  - "mariadb*"
+  - "mysql*"
+  - "gitea-runner*"
+  - "tailscaled*"
+
+# Opt-in maintenance cleanup toggles (all disabled by default)
+maint_cleanup_pkg_autoremove: false
+maint_cleanup_pkg_cache: false
+maint_journal_vacuum_enabled: false
+maint_journal_max_size: "500M"
+maint_journal_max_age: "30d"
+maint_cleanup_old_kernels: false
+maint_keep_kernels: 2

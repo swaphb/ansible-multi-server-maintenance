@@ -1,0 +1,66 @@
+---
+# OS identity and execution mode
+maint_distro_profile: auto
+maint_is_lxc: auto
+maint_raw_mode: false
+
+# Control-node self-awareness
+maint_is_control_node: auto
+maint_control_node_reboot_policy: defer
+maint_control_node_reboot_delay_minutes: 1
+maint_control_node_check_machine_id: true
+
+# Host dependencies, hypervisors, and wave ordering
+maint_depends_on: []
+maint_depends_on_groups: []
+maint_depends_on_any: []
+maint_group_dependencies: {}
+maint_hypervisor: ""
+maint_hypervisor_type: ""
+maint_vmid: ""
+maint_discover_hypervisor_guests: false
+maint_dependency_discovery_command: ""
+maint_ha_groups: []
+maint_dependency_order: dependencies_first
+maint_dependency_mode: maintain
+maint_dependency_abort_on_failure: true
+maint_check_dependencies: true
+maint_require_dependency_ack: true
+maint_allow_dependency_disruption: false
+
+# Disk capacity thresholds (percentage used)
+maint_disk_warn_pct: 80
+maint_disk_fail_pct: 90
+
+# Global action toggles (safe-by-default)
+maint_apply_updates: false
+maint_stage_update: false
+maint_patch_mode: security
+maint_reboot: false
+
+# Risky update guardrails and exemptions
+maint_risky_packages: []
+maint_risky_update_action: fail
+maint_allow_risky_updates: false
+maint_enforce_risky_gate: false
+maint_os_exempt_packages: []
+maint_extra_exempt_packages: {}
+
+# Optional Homebrew read-only preflight inspection
+maint_homebrew_enabled: false
+maint_homebrew_bin: ""
+maint_homebrew_user: ""
+maint_homebrew_exempt_formulae: []
+maint_homebrew_exempt_casks: []
+maint_homebrew_doctor_check: false
+
+# Optional extra package manager preflight inspection
+maint_extra_packages_enabled: false
+maint_npm_packages: []
+maint_npm_update_all_global: false
+maint_pip_packages: []
+
+# Optional Gitea runner read-only preflight inspection
+maint_gitea_runner_enabled: false
+maint_gitea_runner_service: gitea-runner
+maint_gitea_runner_container: gitea-runner

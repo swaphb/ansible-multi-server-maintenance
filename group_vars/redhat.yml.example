@@ -1,0 +1,22 @@
+# RHEL / Rocky / Alma / Fedora / CentOS Stream / Amazon Linux group defaults.
+# Copy to group_vars/redhat.yml (gitignored) to customize.
+
+maint_distro_profile: redhat
+ansible_user: rocky
+
+# Number of retries for dnf/yum metadata or lock contention
+maint_dnf_retries: 3
+maint_dnf_retry_delay: 15
+
+# Example OS package exemptions passed to dnf exclude
+maint_os_exempt_packages: []
+
+# Optional cleanup toggles (opt-in)
+maint_cleanup_pkg_autoremove: false
+maint_cleanup_pkg_cache: false
+maint_cleanup_old_kernels: false
+maint_keep_kernels: 2
+
+# Services asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - sshd

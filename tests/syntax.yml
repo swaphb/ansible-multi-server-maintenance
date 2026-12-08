@@ -1,0 +1,169 @@
+---
+- name: Static syntax check across all maintenance roles and task entrypoints
+  hosts: all
+  gather_facts: false
+  vars:
+    maint_distro_profile: debian
+    maint_apply_updates: false
+    maint_stage_update: false
+    maint_reboot: false
+    maint_extra_packages_enabled: false
+    maint_homebrew_enabled: false
+    maint_container_prune_enabled: false
+    maint_gitea_runner_enabled: false
+    maint_gitea_runner_maintenance: false
+    maint_gitea_runner_update_image: false
+  tasks:
+    - name: Syntax check preflight main
+      ansible.builtin.import_role:
+        name: preflight
+
+    - name: Syntax check preflight control_node
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: control_node.yml
+
+    - name: Syntax check preflight dependency_graph
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: dependency_graph.yml
+
+    - name: Syntax check preflight os_identity
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: os_identity.yml
+
+    - name: Syntax check preflight health_checks
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: health_checks.yml
+
+    - name: Syntax check preflight risky_updates
+      ansible.builtin.import_role:
+        name: preflight
+        tasks_from: risky_updates.yml
+
+    - name: Syntax check os_maintenance main
+      ansible.builtin.import_role:
+        name: os_maintenance
+
+    - name: Syntax check os_maintenance debian
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/debian.yml
+
+    - name: Syntax check os_maintenance redhat
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/redhat.yml
+
+    - name: Syntax check os_maintenance suse
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/suse.yml
+
+    - name: Syntax check os_maintenance arch
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/arch.yml
+
+    - name: Syntax check os_maintenance alpine
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/alpine.yml
+
+    - name: Syntax check os_maintenance flatcar
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/flatcar.yml
+
+    - name: Syntax check os_maintenance fedora_coreos
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/fedora_coreos.yml
+
+    - name: Syntax check os_maintenance microos
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/microos.yml
+
+    - name: Syntax check os_maintenance macos
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: distros/macos.yml
+
+    - name: Syntax check os_maintenance service_restarts
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: service_restarts.yml
+
+    - name: Syntax check os_maintenance cleanup
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: cleanup.yml
+
+    - name: Syntax check extra_packages main
+      ansible.builtin.import_role:
+        name: extra_packages
+
+    - name: Syntax check extra_packages node
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/node.yml
+
+    - name: Syntax check extra_packages python
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/python.yml
+
+    - name: Syntax check extra_packages cargo
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/cargo.yml
+
+    - name: Syntax check extra_packages go
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/go.yml
+
+    - name: Syntax check extra_packages gem
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/gem.yml
+
+    - name: Syntax check extra_packages flatpak
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/flatpak.yml
+
+    - name: Syntax check extra_packages snap
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/snap.yml
+
+    - name: Syntax check extra_packages custom
+      ansible.builtin.import_role:
+        name: extra_packages
+        tasks_from: managers/custom.yml
+
+    - name: Syntax check homebrew_maintenance
+      ansible.builtin.import_role:
+        name: homebrew_maintenance
+
+    - name: Syntax check container_maintenance
+      ansible.builtin.import_role:
+        name: container_maintenance
+
+    - name: Syntax check gitea_runner_maintenance
+      ansible.builtin.import_role:
+        name: gitea_runner_maintenance
+
+    - name: Syntax check reboot_and_verify reboot
+      ansible.builtin.import_role:
+        name: reboot_and_verify
+        tasks_from: reboot.yml
+
+    - name: Syntax check reboot_and_verify verify
+      ansible.builtin.import_role:
+        name: reboot_and_verify
+        tasks_from: verify.yml

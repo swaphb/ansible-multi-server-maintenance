@@ -1,0 +1,71 @@
+---
+- name: Refuse security-only partial upgrades on Arch Linux without full-upgrade opt-in
+  ansible.builtin.assert:
+    that:
+      - not (maint_patch_mode == 'security' and not (maint_arch_allow_full_upgrade | default(false) | bool))
+    fail_msg: >-
+      Arch Linux does not support partial security-only upgrades on {{ inventory_hostname }}.
+      Set maint_patch_mode=all and maint_arch_allow_full_upgrade=true to perform a full system upgrade.
+  changed_when: false
+
+- name: Require explicit maint_arch_allow_full_upgrade opt-in for Pacman upgrades
+  ansible.builtin.assert:
+    that:
+      - maint_arch_allow_full_upgrade | default(false) | bool
+    fail_msg: >-
+      Refusing Arch Linux full upgrade on {{ inventory_hostname }}:
+      set maint_arch_allow_full_upgrade=true to authorize 'pacman -Syu'.
+  changed_when: false
+
+- name: Report pending Pacman updates in check mode without mutating
+  ansible.builtin.command:
+    argv:
+      - pacman
+      - -Qu
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_arch_check_qu
+  when: ansible_check_mode
+
+- name: Output Arch Linux check-mode summary
+  ansible.builtin.debug:
+    msg: >-
+      Check mode on Arch Linux {{ inventory_hostname }}: skipped 'pacman -Syu'
+      ({{ _maint_arch_check_qu.stdout_lines | default([]) | length }} currently known pending updates).
+  when: ansible_check_mode
+
+- name: Perform full Pacman system upgrade on Arch Linux
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['pacman', '-Syu', '--noconfirm']
+        + (['--ignore', maint_effective_os_exempt_packages | join(',')]
+           if ((maint_effective_os_exempt_packages | default([]) | length) > 0)
+           else [])
+      }}
+  register: _maint_pacman_res
+  changed_when: "'there is nothing to do' not in (_maint_pacman_res.stdout | default('') | lower)"
+  when: not ansible_check_mode
+
+- name: Re-check running kernel module directory on Arch Linux (non-LXC)
+  ansible.builtin.stat:
+    path: "/usr/lib/modules/{{ maint_kernel_version }}"
+  check_mode: false
+  register: _maint_arch_post_kmod_stat
+  when: not (maint_effective_is_lxc | default(false) | bool)
+
+- name: Refresh Arch Linux reboot-required fact
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {{
+        (not (maint_effective_is_lxc | default(false) | bool))
+        and (not (_maint_arch_post_kmod_stat.stat.exists | default(true)))
+      }}
+    maint_reboot_reason: >-
+      {{
+        'running kernel modules replaced'
+        if ((not (maint_effective_is_lxc | default(false) | bool))
+            and (not (_maint_arch_post_kmod_stat.stat.exists | default(true))))
+        else 'none'
+      }}

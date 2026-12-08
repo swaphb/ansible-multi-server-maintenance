@@ -1,0 +1,92 @@
+---
+# Go package maintenance
+
+- name: Check whether go binary is available
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - sh
+      - go
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  register: extra_packages_go_bin
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  become: "{{ extra_packages_default_become | bool }}"
+  become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+- name: Warn when go is missing and action is warn
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: go binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+      skipping go package maintenance.
+  when:
+    - extra_packages_go_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'warn'
+
+- name: Fail when go is missing and action is fail
+  ansible.builtin.fail:
+    msg: >-
+      go binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+      and maint_extra_pkg_missing_manager_action is 'fail'.
+  when:
+    - extra_packages_go_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'fail'
+
+- name: Report go updates skipped in check mode
+  ansible.builtin.debug:
+    msg: "[check mode] Skipping go install updates for modules: {{ maint_go_packages }}."
+  when:
+    - extra_packages_go_bin.rc == 0
+    - ansible_check_mode
+
+- name: Install or update configured Go modules
+  ansible.builtin.command:
+    argv:
+      - go
+      - install
+      - >-
+        {%- set mod_name = item.name if (item is mapping) else item -%}
+        {%- set mod_ver = (item.version | default('') | string | trim) if (item is mapping) else '' -%}
+        {%- if mod_ver | length > 0 -%}
+          {{ mod_name ~ '@' ~ mod_ver }}
+        {%- elif '@' in mod_name -%}
+          {{ mod_name }}
+        {%- else -%}
+          {{ mod_name ~ '@latest' }}
+        {%- endif -%}
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  loop: "{{ maint_go_packages }}"
+  loop_control:
+    label: "{{ item.name if (item is mapping) else item }}"
+  register: extra_packages_go_res
+  changed_when: >-
+    (extra_packages_go_res.stdout | default('') | trim | length > 0)
+    or (extra_packages_go_res.stderr | default('') | trim | length > 0)
+  become: >-
+    {{
+      (item.become | default(false) | bool)
+      or (
+        ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+        != (ansible_user | default(ansible_user_id) | string)
+      )
+    }}
+  become_user: >-
+    {{
+      (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+      if (
+        not (item.become | default(false) | bool)
+        and (
+          ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+          != (ansible_user | default(ansible_user_id) | string)
+        )
+      )
+      else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+    }}
+  when:
+    - extra_packages_go_bin.rc == 0
+    - not ansible_check_mode

@@ -1,0 +1,8 @@
+---
+- name: Execute gated reboot workflow when maint_reboot is enabled
+  ansible.builtin.include_tasks: reboot.yml
+  when: maint_reboot | default(false) | bool
+
+- name: Execute read-only verification workflow when maint_reboot is disabled
+  ansible.builtin.include_tasks: verify.yml
+  when: not (maint_reboot | default(false) | bool)

@@ -1,0 +1,38 @@
+name: Gitleaks Secret Scan
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.24.2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install static Gitleaks binary and scan history
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64)  gitleaks_arch="x64" ;;
+            aarch64) gitleaks_arch="arm64" ;;
+            *)
+              echo "Unsupported architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          archive="/tmp/gitleaks.tar.gz"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${gitleaks_arch}.tar.gz"
+          curl -fsSL "$url" -o "$archive"
+          test -s "$archive"
+          tar -xzf "$archive" -C /usr/local/bin gitleaks
+          rm -f "$archive"
+          gitleaks version
+          gitleaks git --config .gitleaks.toml --redact --verbose .

@@ -1,0 +1,65 @@
+title = "ansible-server-maintenance gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "yaml-unencrypted-secret"
+description = "Unencrypted secret value in YAML file (token, secret, password, api_key, webhook_url, private_key)"
+regex = '''(?i)(?:^|\n)[ \t]*[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|webhook[_-]?url|private[_-]?key)[ \t]*:[ \t]*["']?([^\s#"'\n]{6,})["']?'''
+path = '''\.ya?ml$'''
+keywords = [
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "api_key",
+  "api-key",
+  "webhook_url",
+  "webhook-url",
+  "private_key",
+  "private-key",
+]
+
+  [rules.allowlist]
+  description = "Allow example templates, Ansible Vault values, Jinja expressions, and placeholder values"
+  regexTarget = "line"
+  paths = [
+    '''\.example$''',
+    '''^\.gitea/workflows/''',
+  ]
+  regexes = [
+    '''!vault''',
+    '''\$ANSIBLE_VAULT;''',
+    '''REPLACE_WITH_[A-Z0-9_]+''',
+    '''\{\{.*\}\}''',
+    '''(?i):\s*(?:null|~|true|false|\[\]|\{\}|""|'')\s*(?:#.*)?$''',
+  ]
+
+[[rules]]
+id = "unencrypted-private-key"
+description = "Unencrypted PEM private key header"
+regex = '''-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----'''
+
+  [rules.allowlist]
+  description = "Allow example templates and Ansible Vault blocks"
+  paths = [
+    '''\.example$''',
+  ]
+  regexes = [
+    '''!vault''',
+    '''\$ANSIBLE_VAULT;''',
+    '''REPLACE_WITH_[A-Z0-9_]+''',
+  ]
+
+[allowlist]
+description = "Global allowlist for example templates, placeholders, vault blocks, and flake.lock"
+paths = [
+  '''\.example$''',
+  '''^flake\.lock$''',
+]
+regexes = [
+  '''REPLACE_WITH_[A-Z0-9_]+''',
+  '''!vault\s*\|''',
+  '''\$ANSIBLE_VAULT;1\.[12];AES256''',
+]

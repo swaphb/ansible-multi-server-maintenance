@@ -1,0 +1,9 @@
+---
+# Container runtime selection: auto | docker | podman | none
+maint_container_runtime: auto
+
+# Opt-in safe prune (dangling images and build cache ONLY; NEVER prunes volumes)
+maint_container_prune_enabled: false
+
+# Minimum age filter applied to dangling image and build-cache pruning
+maint_container_prune_until: "168h"

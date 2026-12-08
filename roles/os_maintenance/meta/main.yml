@@ -1,0 +1,37 @@
+---
+galaxy_info:
+  role_name: os_maintenance
+  author: server-maintenance
+  description: >-
+    Multi-distro OS security/full patching, immutable OS update staging,
+    package exemption enforcement, policy-driven stale service restarts,
+    and opt-in host cleanup using ansible.builtin modules only.
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+    - name: Ubuntu
+      versions:
+        - all
+    - name: EL
+      versions:
+        - all
+    - name: Fedora
+      versions:
+        - all
+    - name: opensuse
+      versions:
+        - all
+    - name: ArchLinux
+      versions:
+        - all
+    - name: Alpine
+      versions:
+        - all
+    - name: MacOSX
+      versions:
+        - all
+
+dependencies: []

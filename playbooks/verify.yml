@@ -1,0 +1,14 @@
+---
+- name: Read-only post-maintenance fleet verification
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Verify OS identity
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: os_identity.yml
+
+    - name: Run post-maintenance health and drift verification
+      ansible.builtin.include_role:
+        name: reboot_and_verify
+        tasks_from: verify.yml

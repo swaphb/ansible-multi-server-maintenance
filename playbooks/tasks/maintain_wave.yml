@@ -1,0 +1,189 @@
+---
+- name: Collect hosts that failed in earlier maintenance waves
+  ansible.builtin.set_fact:
+    maint_wave_failed_hosts: >-
+      {{
+        (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+        | union(
+            groups['all']
+            | map('extract', hostvars)
+            | selectattr('maint_host_failed', 'defined')
+            | selectattr('maint_host_failed', 'equalto', true)
+            | map(attribute='inventory_hostname')
+            | list
+          )
+        | unique
+        | list
+      }}
+
+- name: Compute failed upstream dependencies for this host
+  ansible.builtin.set_fact:
+    maint_failed_upstream_deps: >-
+      {{
+        (maint_resolved_depends_on | default(maint_depends_on | default([])))
+        | intersect(maint_wave_failed_hosts | default([]))
+        | list
+      }}
+
+- name: Abort host if an upstream dependency failed in an earlier wave
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - maint_failed_upstream_deps | length > 0
+  block:
+    - name: Mark downstream host as failed due to upstream failure
+      ansible.builtin.set_fact:
+        maint_host_failed: true
+
+    - name: Record downstream host in shared failed hosts list
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: >-
+          {{
+            (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+            | union([inventory_hostname])
+            | unique
+            | list
+          }}
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Fail host because upstream dependency failed
+      ansible.builtin.fail:
+        msg: >-
+          Aborting maintenance on {{ inventory_hostname }} because upstream
+          dependency(s) failed in an earlier wave:
+          {{ maint_failed_upstream_deps | join(', ') }}.
+
+- name: Execute wave maintenance with failure tracking
+  block:
+    - name: Run preflight verification and enforce risky-update gate
+      ansible.builtin.include_role:
+        name: preflight
+      vars:
+        maint_enforce_risky_gate: true
+
+    - name: Run optional pre-patch hook (argv list)
+      ansible.builtin.command:
+        argv: "{{ maint_pre_patch_hook }}"
+      no_log: true
+      changed_when: true
+      when:
+        - maint_pre_patch_hook is defined
+        - maint_pre_patch_hook is sequence
+        - maint_pre_patch_hook is not string
+        - maint_pre_patch_hook | length > 0
+        - not ansible_check_mode
+
+    - name: Run optional pre-patch hook (command string)
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - "{{ maint_pre_patch_hook }}"
+      no_log: true
+      changed_when: true
+      when:
+        - maint_pre_patch_hook is defined
+        - maint_pre_patch_hook is string
+        - maint_pre_patch_hook | trim | length > 0
+        - not ansible_check_mode
+
+    - name: Run OS maintenance, stale service restarts, and cleanup
+      ansible.builtin.include_role:
+        name: os_maintenance
+      vars:
+        maint_pre_patch_hook: ""
+        maint_post_patch_hook: ""
+
+    - name: Run extra non-OS package maintenance
+      ansible.builtin.include_role:
+        name: extra_packages
+      when: maint_extra_packages_enabled | default(false) | bool
+
+    - name: Run Homebrew maintenance
+      ansible.builtin.include_role:
+        name: homebrew_maintenance
+      vars:
+        maint_homebrew_inspect_only: false
+      when: maint_homebrew_enabled | default(false) | bool
+
+    - name: Run container runtime maintenance
+      ansible.builtin.include_role:
+        name: container_maintenance
+      when: maint_container_prune_enabled | default(false) | bool
+
+    - name: Validate Gitea runner update prerequisites
+      ansible.builtin.assert:
+        that:
+          - maint_gitea_runner_enabled | default(false) | bool
+          - maint_gitea_runner_maintenance | default(false) | bool
+        fail_msg: >-
+          maint_gitea_runner_update_image=true requires both
+          maint_gitea_runner_enabled=true and maint_gitea_runner_maintenance=true
+          on {{ inventory_hostname }}.
+      when: maint_gitea_runner_update_image | default(false) | bool
+
+    - name: Run Gitea Actions runner maintenance
+      ansible.builtin.include_role:
+        name: gitea_runner_maintenance
+      when:
+        - maint_gitea_runner_enabled | default(false) | bool
+        - maint_gitea_runner_maintenance | default(false) | bool
+
+    - name: Run optional post-patch hook (argv list)
+      ansible.builtin.command:
+        argv: "{{ maint_post_patch_hook }}"
+      no_log: true
+      changed_when: true
+      when:
+        - maint_post_patch_hook is defined
+        - maint_post_patch_hook is sequence
+        - maint_post_patch_hook is not string
+        - maint_post_patch_hook | length > 0
+        - not ansible_check_mode
+
+    - name: Run optional post-patch hook (command string)
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - "{{ maint_post_patch_hook }}"
+      no_log: true
+      changed_when: true
+      when:
+        - maint_post_patch_hook is defined
+        - maint_post_patch_hook is string
+        - maint_post_patch_hook | trim | length > 0
+        - not ansible_check_mode
+
+    - name: Emit post-maintenance summary
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          distro_profile: "{{ maint_effective_distro | default(maint_distro_profile | default('auto')) }}"
+          apply_updates: "{{ maint_apply_updates | default(false) | bool }}"
+          stage_update: "{{ maint_stage_update | default(false) | bool }}"
+          reboot_required: "{{ maint_reboot_required | default(false) }}"
+          stale_services: "{{ maint_stale_services | default([]) }}"
+          risky_updates_flagged: "{{ maint_risky_flagged | default(maint_flagged_risky_updates | default([])) | length }}"
+  rescue:
+    - name: Mark failed host for downstream wave protection
+      ansible.builtin.set_fact:
+        maint_host_failed: true
+
+    - name: Record failed host in shared wave failure list
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: >-
+          {{
+            (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+            | union([inventory_hostname])
+            | unique
+            | list
+          }}
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Re-raise maintenance failure so Ansible exit code reflects failure
+      ansible.builtin.fail:
+        msg: >-
+          Maintenance failed on {{ inventory_hostname }}:
+          {{ ansible_failed_result.msg | default('see preceding task error') }}

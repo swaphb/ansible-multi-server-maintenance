@@ -1,0 +1,100 @@
+---
+# Ruby gem package maintenance
+
+- name: Check whether gem binary is available
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - sh
+      - gem
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  register: extra_packages_gem_bin
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  become: "{{ extra_packages_default_become | bool }}"
+  become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+- name: Warn when gem is missing and action is warn
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: gem binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+      skipping Ruby gem maintenance.
+  when:
+    - extra_packages_gem_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'warn'
+
+- name: Fail when gem is missing and action is fail
+  ansible.builtin.fail:
+    msg: >-
+      gem binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+      and maint_extra_pkg_missing_manager_action is 'fail'.
+  when:
+    - extra_packages_gem_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'fail'
+
+- name: Run Ruby gem maintenance when gem is available
+  when: extra_packages_gem_bin.rc == 0
+  block:
+    - name: Inspect outdated Ruby gems in check mode
+      ansible.builtin.command:
+        argv:
+          - gem
+          - outdated
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_gem_outdated_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+      when: ansible_check_mode
+
+    - name: Report Ruby gem status in check mode
+      ansible.builtin.debug:
+        msg: >-
+          [check mode] Skipping gem updates for packages: {{ maint_gem_packages }};
+          outdated gems: {{ extra_packages_gem_outdated_res.stdout_lines | default([]) }}.
+      when: ansible_check_mode
+
+    - name: Update configured Ruby gems
+      ansible.builtin.command:
+        argv: >-
+          {{
+            ['gem', 'update', item.name, '--version', (item.version | string)]
+            if (item is mapping and (item.version | default('') | string | trim | length > 0))
+            else ['gem', 'update', (item.name if (item is mapping) else item)]
+          }}
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      loop: "{{ maint_gem_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+      register: extra_packages_gem_res
+      changed_when: >-
+        'nothing to update' not in ((extra_packages_gem_res.stdout | default('')) | lower)
+      become: >-
+        {{
+          (item.become | default(false) | bool)
+          or (
+            ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          )
+        }}
+      become_user: >-
+        {{
+          (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+          if (
+            not (item.become | default(false) | bool)
+            and (
+              ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+              != (ansible_user | default(ansible_user_id) | string)
+            )
+          )
+          else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+        }}
+      when: not ansible_check_mode

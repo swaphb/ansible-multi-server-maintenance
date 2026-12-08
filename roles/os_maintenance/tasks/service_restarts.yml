@@ -1,0 +1,114 @@
+---
+- name: Classify stale services against maint_service_restart_exclude and restart policy
+  ansible.builtin.set_fact:
+    _maint_svc_restart_plan_json: >-
+      {%- set stale = maint_stale_services | default([]) -%}
+      {%- set excl_pats = maint_service_restart_exclude | default([]) -%}
+      {%- set allow_list = maint_service_restart_allow | default([]) -%}
+      {%- set allow_norm = [] -%}
+      {%- for a in allow_list -%}
+        {%- set _ = allow_norm.append(a | regex_replace('\\.service$', '')) -%}
+      {%- endfor -%}
+      {%- set excluded = [] -%}
+      {%- set safe = [] -%}
+      {%- set to_restart = [] -%}
+      {%- for svc in stale -%}
+        {%- set svc_base = svc | regex_replace('\\.service$', '') -%}
+        {%- set ex_ns = namespace(hit=false) -%}
+        {%- for pat in excl_pats -%}
+          {%- set pat_base = pat | string | regex_replace('\\.service$', '') -%}
+          {%- set rx = '^' ~ (pat_base | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$' -%}
+          {%- if svc_base is regex(rx) or svc is regex(rx) -%}
+            {%- set ex_ns.hit = true -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if ex_ns.hit -%}
+          {%- set _ = excluded.append(svc) -%}
+        {%- else -%}
+          {%- set _ = safe.append(svc) -%}
+        {%- endif -%}
+        {%- if maint_service_restart_policy == 'allowlist' and (svc in allow_list or svc_base in allow_norm) -%}
+          {%- set _ = to_restart.append(svc) -%}
+        {%- elif maint_service_restart_policy == 'safe_only' and not ex_ns.hit -%}
+          {%- set _ = to_restart.append(svc) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ {
+        'excluded': excluded | sort,
+        'safe': safe | sort,
+        'to_restart': to_restart | sort
+      } | to_json }}
+
+- name: Publish stale service restart plan facts
+  ansible.builtin.set_fact:
+    maint_excluded_stale_services: "{{ (_maint_svc_restart_plan_json | from_json).excluded }}"
+    _maint_services_to_restart: "{{ (_maint_svc_restart_plan_json | from_json).to_restart }}"
+
+- name: Skip redundant stale service restarts when reboot is required and scheduled
+  ansible.builtin.debug:
+    msg: >-
+      Skipping stale service restarts on {{ inventory_hostname }} because a
+      reboot is both required and scheduled (maint_reboot=true,
+      stale_services={{ maint_stale_services | default([]) }}).
+  when:
+    - (maint_stale_services | default([]) | length) > 0
+    - maint_reboot | default(false) | bool
+    - maint_reboot_required | default(false) | bool
+
+- name: Restart selected stale services per maint_service_restart_policy
+  ansible.builtin.service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ _maint_services_to_restart }}"
+  when:
+    - (_maint_services_to_restart | length) > 0
+    - not ((maint_reboot | default(false) | bool) and (maint_reboot_required | default(false) | bool))
+
+- name: Verify restarted systemd services are active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ item }}"
+  changed_when: false
+  loop: "{{ _maint_services_to_restart }}"
+  when:
+    - not ansible_check_mode
+    - maint_effective_distro != 'alpine'
+    - (_maint_services_to_restart | length) > 0
+    - not ((maint_reboot | default(false) | bool) and (maint_reboot_required | default(false) | bool))
+
+- name: Verify restarted OpenRC services are running on Alpine
+  ansible.builtin.command:
+    argv:
+      - rc-service
+      - "{{ item }}"
+      - status
+  changed_when: false
+  loop: "{{ _maint_services_to_restart }}"
+  when:
+    - not ansible_check_mode
+    - maint_effective_distro == 'alpine'
+    - (_maint_services_to_restart | length) > 0
+    - not ((maint_reboot | default(false) | bool) and (maint_reboot_required | default(false) | bool))
+
+- name: Report stale service restart summary and any remaining protected units
+  ansible.builtin.debug:
+    msg: >-
+      Stale services [{{ inventory_hostname }}]
+      (policy={{ maint_service_restart_policy }}):
+      restarted={{
+        []
+        if ((maint_reboot | default(false) | bool) and (maint_reboot_required | default(false) | bool))
+        else _maint_services_to_restart
+      }},
+      protected_excluded={{ maint_excluded_stale_services }},
+      remaining={{
+        (maint_stale_services | default([]))
+        | difference(
+            []
+            if ((maint_reboot | default(false) | bool) and (maint_reboot_required | default(false) | bool))
+            else _maint_services_to_restart
+          )
+      }}
+  when: (maint_stale_services | default([]) | length) > 0

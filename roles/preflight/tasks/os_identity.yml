@@ -1,0 +1,184 @@
+---
+- name: Validate maint_distro_profile setting
+  ansible.builtin.assert:
+    that:
+      - >-
+        maint_distro_profile in [
+          'auto', 'debian', 'redhat', 'suse', 'arch',
+          'alpine', 'flatcar', 'fedora_coreos', 'microos', 'macos'
+        ]
+    fail_msg: >-
+      Invalid maint_distro_profile '{{ maint_distro_profile }}' on {{ inventory_hostname }}.
+  changed_when: false
+
+- name: Read /etc/os-release in raw mode when Python is unavailable
+  ansible.builtin.raw: cat /etc/os-release
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_raw_os_release
+  when: maint_raw_mode | default(false) | bool
+
+- name: Read running kernel version in raw mode
+  ansible.builtin.raw: uname -r
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_raw_uname
+  when: maint_raw_mode | default(false) | bool
+
+- name: Gather minimal Ansible facts when not in raw mode and facts are missing
+  ansible.builtin.setup:
+    gather_subset:
+      - "min"
+      - "virtual"
+  check_mode: false
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - (ansible_facts | default({})).get('os_family') is none
+
+- name: Read /etc/os-release on Linux hosts
+  ansible.builtin.slurp:
+    src: /etc/os-release
+  check_mode: false
+  failed_when: false
+  register: _maint_linux_os_release_raw
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - ansible_facts.get('system', '') == 'Linux'
+
+- name: Check for ostree-booted marker on Linux hosts
+  ansible.builtin.stat:
+    path: /run/ostree-booted
+  check_mode: false
+  register: _maint_ostree_booted_stat
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - ansible_facts.get('system', '') == 'Linux'
+
+- name: Read macOS version via sw_vers on Darwin hosts
+  ansible.builtin.command:
+    argv:
+      - sw_vers
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_macos_sw_vers
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - ansible_facts.get('system', '') == 'Darwin'
+
+- name: Parse OS release metadata and resolve effective distro profile
+  ansible.builtin.set_fact:
+    _maint_os_identity_json: >-
+      {%- if maint_raw_mode | default(false) | bool -%}
+        {%- set os_text = _maint_raw_os_release.stdout | default('') -%}
+        {%- set sys_name = 'Linux' -%}
+        {%- set os_fam = '' -%}
+        {%- set kernel_ver = (_maint_raw_uname.stdout | default('') | trim) -%}
+        {%- set ostree_booted = false -%}
+        {%- set virt_type = '' -%}
+      {%- else -%}
+        {%- set os_text = (
+          (_maint_linux_os_release_raw.content | b64decode)
+          if (_maint_linux_os_release_raw is defined
+              and _maint_linux_os_release_raw.content is defined
+              and _maint_linux_os_release_raw.content | length > 0)
+          else ''
+        ) -%}
+        {%- set sys_name = ansible_facts.get('system', '') -%}
+        {%- set os_fam = ansible_facts.get('os_family', '') -%}
+        {%- set kernel_ver = ansible_facts.get('kernel', '') -%}
+        {%- set ostree_booted = (_maint_ostree_booted_stat.stat.exists | default(false)) if (_maint_ostree_booted_stat is defined) else false -%}
+        {%- set virt_type = ansible_facts.get('virtualization_type', '') -%}
+      {%- endif -%}
+      {%- set kv = namespace(id='', id_like='', variant_id='', pretty_name='', version_id='') -%}
+      {%- for raw_line in os_text.splitlines() -%}
+        {%- set line = raw_line | trim -%}
+        {%- if line.startswith('ID=') -%}
+          {%- set kv.id = line[3:] | trim | trim('"') | trim("'") | lower -%}
+        {%- elif line.startswith('ID_LIKE=') -%}
+          {%- set kv.id_like = line[8:] | trim | trim('"') | trim("'") | lower -%}
+        {%- elif line.startswith('VARIANT_ID=') -%}
+          {%- set kv.variant_id = line[11:] | trim | trim('"') | trim("'") | lower -%}
+        {%- elif line.startswith('PRETTY_NAME=') -%}
+          {%- set kv.pretty_name = line[12:] | trim | trim('"') | trim("'") -%}
+        {%- elif line.startswith('VERSION_ID=') -%}
+          {%- set kv.version_id = line[11:] | trim | trim('"') | trim("'") -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- if sys_name == 'Darwin' or os_fam == 'Darwin' -%}
+        {%- set eff_distro = 'macos' -%}
+        {%- set mac_lines = (_maint_macos_sw_vers.stdout_lines | default([])) -%}
+        {%- set os_ver = mac_lines | join(' | ') if (mac_lines | length > 0) else ('macOS ' ~ ansible_facts.get('distribution_version', '')) -%}
+      {%- elif kv.id == 'flatcar' or (ansible_facts.get('distribution', '') | lower) == 'flatcar' -%}
+        {%- set eff_distro = 'flatcar' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('Flatcar ' ~ kv.version_id) -%}
+      {%- elif kv.id == 'fedora' and (kv.variant_id in ['coreos', 'silverblue', 'kinoite', 'iot', 'sericea', 'onyx'] or ostree_booted) -%}
+        {%- set eff_distro = 'fedora_coreos' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('Fedora CoreOS ' ~ kv.version_id) -%}
+      {%- elif kv.id in ['opensuse-microos', 'sle-micro'] or ('microos' in kv.id) -%}
+        {%- set eff_distro = 'microos' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('MicroOS ' ~ kv.version_id) -%}
+      {%- elif os_fam == 'Debian' or kv.id in ['debian', 'ubuntu', 'raspbian', 'linuxmint', 'pop', 'armbian', 'kali'] or ('debian' in kv.id_like) -%}
+        {%- set eff_distro = 'debian' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('Debian ' ~ kv.version_id) -%}
+      {%- elif os_fam == 'RedHat'
+          or kv.id in ['rhel', 'rocky', 'almalinux', 'centos', 'fedora', 'amzn', 'ol']
+          or ('rhel' in kv.id_like) or ('fedora' in kv.id_like) -%}
+        {%- set eff_distro = 'redhat' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('RedHat ' ~ kv.version_id) -%}
+      {%- elif os_fam == 'Suse' or ('suse' in kv.id) or ('suse' in kv.id_like) -%}
+        {%- set eff_distro = 'suse' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('SUSE ' ~ kv.version_id) -%}
+      {%- elif os_fam == 'Archlinux' or kv.id in ['arch', 'endeavouros', 'manjaro'] or ('arch' in kv.id_like) -%}
+        {%- set eff_distro = 'arch' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else 'Arch Linux' -%}
+      {%- elif os_fam == 'Alpine' or kv.id == 'alpine' -%}
+        {%- set eff_distro = 'alpine' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else ('Alpine ' ~ kv.version_id) -%}
+      {%- else -%}
+        {%- set eff_distro = 'unknown' -%}
+        {%- set os_ver = kv.pretty_name if (kv.pretty_name | length > 0) else 'unknown' -%}
+      {%- endif -%}
+      {%- if (maint_is_lxc | string | lower) in ['true', 'false'] -%}
+        {%- set eff_lxc = maint_is_lxc | bool -%}
+      {%- else -%}
+        {%- set eff_lxc = (virt_type == 'lxc') -%}
+      {%- endif -%}
+      {{ {
+        'effective_distro': eff_distro,
+        'is_immutable': eff_distro in ['flatcar', 'fedora_coreos', 'microos'],
+        'is_lxc': eff_lxc,
+        'os_version': os_ver,
+        'kernel_version': kernel_ver
+      } | to_json }}
+
+- name: Publish OS identity facts on host
+  ansible.builtin.set_fact:
+    maint_effective_distro: "{{ (_maint_os_identity_json | from_json).effective_distro }}"
+    maint_is_immutable: "{{ (_maint_os_identity_json | from_json).is_immutable | bool }}"
+    maint_effective_is_lxc: "{{ (_maint_os_identity_json | from_json).is_lxc | bool }}"
+    maint_os_version: "{{ (_maint_os_identity_json | from_json).os_version }}"
+    maint_kernel_version: "{{ (_maint_os_identity_json | from_json).kernel_version }}"
+
+- name: Fail if host OS could not be identified
+  ansible.builtin.assert:
+    that:
+      - maint_effective_distro != 'unknown'
+    fail_msg: >-
+      Could not determine supported distro profile on {{ inventory_hostname }}
+      (os_version='{{ maint_os_version }}'). Check SSH connectivity, Python
+      availability (or maint_raw_mode), and /etc/os-release.
+  changed_when: false
+
+- name: Assert detected distro matches configured maint_distro_profile
+  ansible.builtin.assert:
+    that:
+      - maint_distro_profile == 'auto' or maint_effective_distro == maint_distro_profile
+    fail_msg: >-
+      OS identity mismatch on {{ inventory_hostname }}: configured
+      maint_distro_profile='{{ maint_distro_profile }}' does not match detected
+      distro '{{ maint_effective_distro }}' ({{ maint_os_version }}).
+      Move the host to the correct inventory group or fix maint_distro_profile.
+  changed_when: false

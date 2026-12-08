@@ -1,0 +1,93 @@
+---
+- name: Collect hosts that failed in earlier reboot waves
+  ansible.builtin.set_fact:
+    maint_wave_failed_hosts: >-
+      {{
+        (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+        | union(
+            groups['all']
+            | map('extract', hostvars)
+            | selectattr('maint_host_failed', 'defined')
+            | selectattr('maint_host_failed', 'equalto', true)
+            | map(attribute='inventory_hostname')
+            | list
+          )
+        | unique
+        | list
+      }}
+
+- name: Compute failed upstream dependencies before reboot
+  ansible.builtin.set_fact:
+    maint_failed_upstream_deps: >-
+      {{
+        (maint_resolved_depends_on | default(maint_depends_on | default([])))
+        | intersect(maint_wave_failed_hosts | default([]))
+        | list
+      }}
+
+- name: Abort reboot if an upstream dependency failed in an earlier wave
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - maint_failed_upstream_deps | length > 0
+  block:
+    - name: Mark downstream host as failed due to upstream failure
+      ansible.builtin.set_fact:
+        maint_host_failed: true
+
+    - name: Record downstream host in shared failed hosts list
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: >-
+          {{
+            (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+            | union([inventory_hostname])
+            | unique
+            | list
+          }}
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Fail host because upstream dependency failed
+      ansible.builtin.fail:
+        msg: >-
+          Aborting reboot on {{ inventory_hostname }} because upstream
+          dependency(s) failed in an earlier wave:
+          {{ maint_failed_upstream_deps | join(', ') }}.
+
+- name: Execute wave reboot with live preflight refresh and failure tracking
+  block:
+    - name: Refresh OS identity and live reboot-required state before reboot
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: os_identity.yml
+
+    - name: Refresh live health and reboot-required checks
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: health_checks.yml
+
+    - name: Execute gated reboot and post-boot verification
+      ansible.builtin.include_role:
+        name: reboot_and_verify
+        tasks_from: reboot.yml
+  rescue:
+    - name: Mark failed host for downstream reboot wave protection
+      ansible.builtin.set_fact:
+        maint_host_failed: true
+
+    - name: Record failed host in shared wave failure list
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: >-
+          {{
+            (hostvars['localhost']['maint_wave_failed_hosts'] | default([]))
+            | union([inventory_hostname])
+            | unique
+            | list
+          }}
+      delegate_to: localhost
+      delegate_facts: true
+
+    - name: Re-raise reboot failure so max_fail_percentage halts remaining hosts
+      ansible.builtin.fail:
+        msg: >-
+          Reboot or post-boot verification failed on {{ inventory_hostname }}:
+          {{ ansible_failed_result.msg | default('see preceding task error') }}

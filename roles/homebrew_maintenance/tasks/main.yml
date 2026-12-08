@@ -1,0 +1,339 @@
+---
+- name: Run Homebrew maintenance when enabled
+  when: maint_homebrew_enabled | bool
+  block:
+    - name: Resolve probe user home directory for user Linuxbrew detection
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts['python']['executable'] | default('python3') }}"
+          - -c
+          - "import os, pwd, sys; u = sys.argv[1]; print(pwd.getpwnam(u).pw_dir if u else os.path.expanduser('~'))"
+          - "{{ maint_homebrew_user if (maint_homebrew_user | trim | length > 0) else (ansible_user | default(ansible_user_id) | default('')) }}"
+      register: homebrew_maintenance_probe_home_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: false
+
+    - name: Build candidate Homebrew binary paths
+      ansible.builtin.set_fact:
+        homebrew_maintenance_candidate_paths: >-
+          {{
+            [maint_homebrew_bin | trim]
+            if (maint_homebrew_bin | trim | length > 0)
+            else (
+              [
+                '/opt/homebrew/bin/brew',
+                '/usr/local/bin/brew',
+                '/home/linuxbrew/.linuxbrew/bin/brew',
+              ]
+              + (
+                [(homebrew_maintenance_probe_home_res.stdout | trim) ~ '/.linuxbrew/bin/brew']
+                if (homebrew_maintenance_probe_home_res.rc == 0 and (homebrew_maintenance_probe_home_res.stdout | trim | length > 0))
+                else []
+              )
+            )
+          }}
+
+    - name: Check candidate Homebrew binary locations
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ homebrew_maintenance_candidate_paths }}"
+      register: homebrew_maintenance_stat_results
+      check_mode: false
+
+    - name: Select first executable Homebrew binary and its file owner
+      ansible.builtin.set_fact:
+        homebrew_maintenance_detected_bin: >-
+          {%- set ns = namespace(found='') -%}
+          {%- for res in homebrew_maintenance_stat_results.results | default([]) -%}
+            {%- if (ns.found | length == 0) and (res.stat.exists | default(false)) and (res.stat.executable | default(false)) -%}
+              {%- set ns.found = res.item -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ ns.found }}
+        homebrew_maintenance_bin_owner: >-
+          {%- set ns = namespace(owner='') -%}
+          {%- for res in homebrew_maintenance_stat_results.results | default([]) -%}
+            {%- if (ns.owner | length == 0) and (res.stat.exists | default(false)) and (res.stat.executable | default(false)) -%}
+              {%- set ns.owner = res.stat.pw_name | default('') -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ ns.owner }}
+
+    - name: Record empty Homebrew facts when brew binary is missing
+      ansible.builtin.set_fact:
+        maint_homebrew_available: false
+        maint_homebrew_outdated_formulae: []
+        maint_homebrew_outdated_casks: []
+      when: homebrew_maintenance_detected_bin | length == 0
+
+    - name: Fail when Homebrew binary is missing and maint_homebrew_fail_if_missing is true
+      ansible.builtin.fail:
+        msg: >-
+          Homebrew binary was not found in candidate paths {{ homebrew_maintenance_candidate_paths }}
+          and maint_homebrew_fail_if_missing is enabled.
+      when:
+        - homebrew_maintenance_detected_bin | length == 0
+        - maint_homebrew_fail_if_missing | bool
+
+    - name: Skip gracefully when Homebrew binary is not installed
+      ansible.builtin.debug:
+        msg: >-
+          Homebrew not found on {{ inventory_hostname }}
+          (checked {{ homebrew_maintenance_candidate_paths }}); skipping Homebrew maintenance.
+      when:
+        - homebrew_maintenance_detected_bin | length == 0
+        - not (maint_homebrew_fail_if_missing | bool)
+
+    - name: Inspect and maintain Homebrew installation
+      when: homebrew_maintenance_detected_bin | length > 0
+      block:
+        - name: Determine effective non-root Homebrew user
+          ansible.builtin.set_fact:
+            maint_homebrew_available: true
+            maint_effective_homebrew_user: >-
+              {%- if maint_homebrew_user | trim | length > 0 -%}
+                {{ maint_homebrew_user | trim }}
+              {%- elif (homebrew_maintenance_bin_owner | trim | length > 0) and (homebrew_maintenance_bin_owner | trim != 'root') -%}
+                {{ homebrew_maintenance_bin_owner | trim }}
+              {%- else -%}
+                {{ ansible_user | default(ansible_user_id) | default('') }}
+              {%- endif -%}
+
+        - name: Assert Homebrew will not execute as root
+          ansible.builtin.assert:
+            that:
+              - maint_effective_homebrew_user | trim | length > 0
+              - maint_effective_homebrew_user | trim != 'root'
+            fail_msg: >-
+              Homebrew refuses to run as root (resolved user: '{{ maint_effective_homebrew_user }}').
+              Configure maint_homebrew_user to a non-root user.
+
+        - name: Compute Homebrew privilege escalation and environment
+          ansible.builtin.set_fact:
+            homebrew_maintenance_need_become: >-
+              {{
+                (maint_effective_homebrew_user | trim)
+                != (ansible_user | default(ansible_user_id) | default('') | trim)
+              }}
+            homebrew_maintenance_readonly_env:
+              HOMEBREW_NO_AUTO_UPDATE: "1"
+              HOMEBREW_NO_ENV_HINTS: "1"
+            homebrew_maintenance_action_env:
+              HOMEBREW_NO_AUTO_UPDATE: "1"
+              HOMEBREW_NO_ENV_HINTS: "1"
+
+        - name: Report brew update skipped in check or inspect_only mode
+          ansible.builtin.debug:
+            msg: >-
+              [dry-run] Skipping 'brew update' on {{ inventory_hostname }}
+              (check_mode={{ ansible_check_mode }}, inspect_only={{ maint_homebrew_inspect_only | bool }}).
+          when:
+            - maint_homebrew_update_self | bool
+            - (maint_homebrew_inspect_only | bool) or ansible_check_mode
+
+        - name: Update Homebrew itself and taps when maint_homebrew_update_self is enabled
+          ansible.builtin.command:
+            argv:
+              - "{{ homebrew_maintenance_detected_bin }}"
+              - update
+          environment:
+            HOMEBREW_NO_ENV_HINTS: "1"
+          register: homebrew_maintenance_update_res
+          changed_when: "'Already up-to-date.' not in (homebrew_maintenance_update_res.stdout | default(''))"
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when:
+            - maint_homebrew_update_self | bool
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+
+        - name: Inspect outdated Homebrew formulae and casks (read-only)
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [homebrew_maintenance_detected_bin, 'outdated', '--json=v2']
+                + (
+                    ['--greedy']
+                    if ((maint_homebrew_cask_greedy | bool) and ((ansible_facts['os_family'] | default('')) == 'Darwin'))
+                    else []
+                  )
+              }}
+          environment: "{{ homebrew_maintenance_readonly_env }}"
+          register: homebrew_maintenance_outdated_res
+          check_mode: false
+          changed_when: false
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+
+        - name: Parse outdated Homebrew formulae and casks facts
+          ansible.builtin.set_fact:
+            maint_homebrew_outdated_formulae: >-
+              {{
+                ((homebrew_maintenance_outdated_res.stdout | from_json).formulae | default([]))
+                if (homebrew_maintenance_outdated_res.stdout | default('') | trim | length > 0)
+                else []
+              }}
+            maint_homebrew_outdated_casks: >-
+              {{
+                ((homebrew_maintenance_outdated_res.stdout | from_json).casks | default([]))
+                if (homebrew_maintenance_outdated_res.stdout | default('') | trim | length > 0)
+                else []
+              }}
+
+        - name: Compute allowed Homebrew formulae and casks respecting exemptions and risky skips
+          ansible.builtin.set_fact:
+            homebrew_maintenance_outdated_formula_names: >-
+              {%- set names = [] -%}
+              {%- for f in maint_homebrew_outdated_formulae -%}
+                {%- if not (f.pinned | default(false) | bool) -%}
+                  {%- set _ = names.append(f.name) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ names }}
+            homebrew_maintenance_outdated_cask_names: >-
+              {{ maint_homebrew_outdated_casks | map(attribute='name') | list }}
+            homebrew_maintenance_effective_exempt_formulae: >-
+              {{
+                (maint_homebrew_exempt_formulae | default([]))
+                + (maint_risky_skip_homebrew_formulae | default([]))
+                + (
+                    maint_risky_skip_packages.homebrew
+                    if (maint_risky_skip_packages is defined and maint_risky_skip_packages is mapping and maint_risky_skip_packages.homebrew is defined)
+                    else []
+                  )
+              }}
+            homebrew_maintenance_effective_exempt_casks: >-
+              {{
+                (maint_homebrew_exempt_casks | default([]))
+                + (maint_risky_skip_homebrew_casks | default([]))
+                + (
+                    maint_risky_skip_packages.homebrew
+                    if (maint_risky_skip_packages is defined and maint_risky_skip_packages is mapping and maint_risky_skip_packages.homebrew is defined)
+                    else []
+                  )
+              }}
+
+        - name: Filter outdated formulae and casks against allowlists and exemptions
+          ansible.builtin.set_fact:
+            homebrew_maintenance_allowed_formulae: >-
+              {%- set candidates = homebrew_maintenance_outdated_formula_names -%}
+              {%- if maint_homebrew_formulae | length > 0 -%}
+                {%- set candidates = candidates | select('in', maint_homebrew_formulae) | list -%}
+              {%- endif -%}
+              {{ candidates | difference(homebrew_maintenance_effective_exempt_formulae) }}
+            homebrew_maintenance_allowed_casks: >-
+              {%- set candidates = homebrew_maintenance_outdated_cask_names -%}
+              {%- if maint_homebrew_casks | length > 0 -%}
+                {%- set candidates = candidates | select('in', maint_homebrew_casks) | list -%}
+              {%- endif -%}
+              {{ candidates | difference(homebrew_maintenance_effective_exempt_casks) }}
+
+        - name: Run optional read-only brew doctor check
+          ansible.builtin.command:
+            argv:
+              - "{{ homebrew_maintenance_detected_bin }}"
+              - doctor
+          environment: "{{ homebrew_maintenance_readonly_env }}"
+          register: homebrew_maintenance_doctor_res
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when: maint_homebrew_doctor_check | bool
+
+        - name: Warn when brew doctor reported warnings
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: 'brew doctor' reported issues on {{ inventory_hostname }}:
+              {{ (homebrew_maintenance_doctor_res.stdout | default('')) ~ '\n' ~ (homebrew_maintenance_doctor_res.stderr | default('')) }}
+          when:
+            - maint_homebrew_doctor_check | bool
+            - homebrew_maintenance_doctor_res.rc | default(0) != 0
+
+        - name: Report Homebrew inspection summary
+          ansible.builtin.debug:
+            msg: >-
+              Homebrew ({{ homebrew_maintenance_detected_bin }}, user={{ maint_effective_homebrew_user }}):
+              outdated_formulae={{ homebrew_maintenance_outdated_formula_names }},
+              allowed_formulae={{ homebrew_maintenance_allowed_formulae }},
+              outdated_casks={{ homebrew_maintenance_outdated_cask_names }},
+              allowed_casks={{ homebrew_maintenance_allowed_casks }}.
+
+        - name: Upgrade allowed Homebrew formulae
+          ansible.builtin.command:
+            argv: "{{ [homebrew_maintenance_detected_bin, 'upgrade', '--formula'] + homebrew_maintenance_allowed_formulae }}"
+          environment: "{{ homebrew_maintenance_action_env }}"
+          register: homebrew_maintenance_upgrade_formulae_res
+          changed_when: true
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when:
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+            - maint_homebrew_upgrade_formulae | bool
+            - homebrew_maintenance_allowed_formulae | length > 0
+
+        - name: Skip Homebrew cask upgrades on non-Darwin hosts
+          ansible.builtin.debug:
+            msg: >-
+              Skipping Homebrew cask upgrades on {{ inventory_hostname }}
+              (os_family={{ ansible_facts['os_family'] | default('unknown') }} is not Darwin).
+          when:
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+            - maint_homebrew_upgrade_casks | bool
+            - (ansible_facts['os_family'] | default('')) != 'Darwin'
+
+        - name: Upgrade allowed Homebrew casks on macOS
+          ansible.builtin.command:
+            argv: >-
+              {{
+                [homebrew_maintenance_detected_bin, 'upgrade', '--cask']
+                + (['--greedy'] if (maint_homebrew_cask_greedy | bool) else [])
+                + homebrew_maintenance_allowed_casks
+              }}
+          environment: "{{ homebrew_maintenance_action_env }}"
+          register: homebrew_maintenance_upgrade_casks_res
+          changed_when: true
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when:
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+            - maint_homebrew_upgrade_casks | bool
+            - (ansible_facts['os_family'] | default('')) == 'Darwin'
+            - homebrew_maintenance_allowed_casks | length > 0
+
+        - name: Run Homebrew cleanup when enabled
+          ansible.builtin.command:
+            argv:
+              - "{{ homebrew_maintenance_detected_bin }}"
+              - cleanup
+              - "--prune={{ maint_homebrew_prune_days }}"
+          environment: "{{ homebrew_maintenance_action_env }}"
+          register: homebrew_maintenance_cleanup_res
+          changed_when: (homebrew_maintenance_cleanup_res.stdout | default('') | trim | length) > 0
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when:
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+            - maint_homebrew_cleanup | bool
+
+        - name: Run Homebrew autoremove when enabled
+          ansible.builtin.command:
+            argv:
+              - "{{ homebrew_maintenance_detected_bin }}"
+              - autoremove
+          environment: "{{ homebrew_maintenance_action_env }}"
+          register: homebrew_maintenance_autoremove_res
+          changed_when: (homebrew_maintenance_autoremove_res.stdout | default('') | trim | length) > 0
+          become: "{{ homebrew_maintenance_need_become | bool }}"
+          become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          when:
+            - not (maint_homebrew_inspect_only | bool)
+            - not ansible_check_mode
+            - maint_homebrew_autoremove | bool

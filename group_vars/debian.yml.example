@@ -1,0 +1,25 @@
+# Debian / Ubuntu / Armbian group defaults.
+# Copy to group_vars/debian.yml (gitignored) to customize.
+
+maint_distro_profile: debian
+ansible_user: debian
+
+# Use apt upgrade: dist instead of upgrade: safe when maint_patch_mode == "all"
+maint_apt_dist_upgrade: false
+
+# Automatically place apt-mark holds for packages listed in maint_os_exempt_packages.
+# When false, preflight/maintain fails if an exempt package is upgradable and unheld.
+maint_apt_manage_holds: false
+
+# APT lock timeout in seconds (prevents failures when unattended-upgrades holds the lock)
+maint_apt_lock_timeout: 300
+
+# Optional cleanup toggles (opt-in)
+maint_cleanup_pkg_autoremove: false
+maint_cleanup_pkg_cache: false
+maint_cleanup_old_kernels: false
+maint_keep_kernels: 2
+
+# Services asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - ssh

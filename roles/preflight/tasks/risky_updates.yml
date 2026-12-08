@@ -1,0 +1,186 @@
+---
+- name: Validate maint_risky_update_action setting
+  ansible.builtin.assert:
+    that:
+      - maint_risky_update_action in ['fail', 'skip', 'warn']
+    fail_msg: >-
+      Invalid maint_risky_update_action '{{ maint_risky_update_action }}'.
+      Allowed values: fail, skip, warn.
+  changed_when: false
+
+- name: Evaluate pending package candidates against maint_risky_packages rules
+  ansible.builtin.set_fact:
+    _maint_risky_eval_json: >-
+      {%- set candidates = maint_all_pending_candidates | default(maint_pending_updates | default([])) -%}
+      {%- set rules = maint_risky_packages | default([]) -%}
+      {%- set os_exempts = maint_os_exempt_packages | default([]) -%}
+      {%- set hb_exempts = (maint_homebrew_exempt_formulae | default([])) + (maint_homebrew_exempt_casks | default([])) -%}
+      {%- set extra_exempt_map = maint_extra_exempt_packages | default({}) -%}
+      {%- set flagged = [] -%}
+      {%- for pkg in candidates -%}
+        {%- set pkg_name = pkg.get('name', '') | string -%}
+        {%- set pkg_scope = pkg.get('scope', 'os') | string -%}
+        {%- set raw_inst = pkg.get('installed_version', '') | string -%}
+        {%- set raw_cand = pkg.get('candidate_version', '') | string -%}
+        {%- set norm_inst = raw_inst | regex_replace('^[0-9]+:', '') -%}
+        {%- set norm_cand = raw_cand | regex_replace('^[0-9]+:', '') -%}
+        {# Check whether package is already exempted for its scope #}
+        {%- set ex_ns = namespace(is_exempt=false) -%}
+        {%- set scope_exempt_list = (
+          os_exempts if pkg_scope == 'os'
+          else (hb_exempts if pkg_scope == 'homebrew' else extra_exempt_map.get(pkg_scope, []))
+        ) -%}
+        {%- for ex_pat in scope_exempt_list -%}
+          {%- set ex_rx = '^' ~ (ex_pat | string | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$' -%}
+          {%- if pkg_name is regex(ex_rx) -%}
+            {%- set ex_ns.is_exempt = true -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- if not ex_ns.is_exempt -%}
+          {%- for rule in rules -%}
+            {%- set r_name = (rule.get('name', rule) if (rule is mapping) else rule) | string -%}
+            {%- set r_scope = (rule.get('scope', 'os') if (rule is mapping) else 'os') | string -%}
+            {%- set r_max = (rule.get('max_version', '') if (rule is mapping) else '') | string -%}
+            {%- set r_block_major = (rule.get('block_major_upgrade', false) if (rule is mapping) else false) | bool -%}
+            {%- set r_reason = (rule.get('reason', 'Matched risky package rule') if (rule is mapping) else 'Matched risky package rule') | string -%}
+            {%- if r_scope == 'all' or r_scope == pkg_scope -%}
+              {%- set name_rx = '^' ~ (r_name | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$' -%}
+              {%- if pkg_name is regex(name_rx) -%}
+                {%- set matched = namespace(hit=false, trigger='name_match') -%}
+                {%- if (r_max | length) == 0 and not r_block_major -%}
+                  {%- set matched.hit = true -%}
+                  {%- set matched.trigger = 'any_update' -%}
+                {%- else -%}
+                  {%- if (r_max | length) > 0 and (norm_cand | length) > 0 -%}
+                    {%- if norm_cand is version(r_max, '>') -%}
+                      {%- set matched.hit = true -%}
+                      {%- set matched.trigger = 'max_version>' ~ r_max -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                  {%- if r_block_major and (norm_inst | length) > 0 and (norm_cand | length) > 0 -%}
+                    {%- set inst_major = (norm_inst | regex_search('^[0-9]+')) | default('', true) -%}
+                    {%- set cand_major = (norm_cand | regex_search('^[0-9]+')) | default('', true) -%}
+                    {%- if (inst_major | length > 0) and (cand_major | length > 0) and (cand_major is version(inst_major, '>')) -%}
+                      {%- set matched.hit = true -%}
+                      {%- set matched.trigger = 'major_upgrade:' ~ inst_major ~ '->' ~ cand_major -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+                {%- if matched.hit -%}
+                  {%- set _ = flagged.append({
+                    'name': pkg_name,
+                    'scope': pkg_scope,
+                    'installed_version': raw_inst,
+                    'candidate_version': raw_cand,
+                    'trigger': matched.trigger,
+                    'rule': r_name,
+                    'reason': r_reason
+                  }) -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ flagged | to_json }}
+
+- name: Publish flagged risky updates fact
+  ansible.builtin.set_fact:
+    maint_flagged_risky_updates: "{{ _maint_risky_eval_json | from_json }}"
+
+- name: Compute effective exempt package lists (applying skip policy when active)
+  ansible.builtin.set_fact:
+    _maint_effective_exempts_json: >-
+      {%- set skip_active = (maint_enforce_risky_gate | default(false) | bool)
+                            and (maint_risky_update_action == 'skip')
+                            and not (maint_allow_risky_updates | default(false) | bool) -%}
+      {%- set os_ex = (maint_os_exempt_packages | default([])) | list -%}
+      {%- set hb_f_ex = (maint_homebrew_exempt_formulae | default([])) | list -%}
+      {%- set hb_c_ex = (maint_homebrew_exempt_casks | default([])) | list -%}
+      {%- set extra_ex = {} -%}
+      {%- for k, v in (maint_extra_exempt_packages | default({})).items() -%}
+        {%- set _ = extra_ex.update({k: v | list}) -%}
+      {%- endfor -%}
+      {%- if skip_active -%}
+        {%- for item in maint_flagged_risky_updates -%}
+          {%- if item.scope == 'os' -%}
+            {%- if item.name not in os_ex -%}
+              {%- set _ = os_ex.append(item.name) -%}
+            {%- endif -%}
+          {%- elif item.scope == 'homebrew' -%}
+            {%- if item.name not in hb_f_ex -%}
+              {%- set _ = hb_f_ex.append(item.name) -%}
+            {%- endif -%}
+            {%- if item.name not in hb_c_ex -%}
+              {%- set _ = hb_c_ex.append(item.name) -%}
+            {%- endif -%}
+          {%- else -%}
+            {%- set cur_list = extra_ex.get(item.scope, []) | list -%}
+            {%- if item.name not in cur_list -%}
+              {%- set _ = cur_list.append(item.name) -%}
+            {%- endif -%}
+            {%- set _ = extra_ex.update({item.scope: cur_list}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ {
+        'os': os_ex,
+        'hb_formulae': hb_f_ex,
+        'hb_casks': hb_c_ex,
+        'extra': extra_ex
+      } | to_json }}
+
+- name: Publish effective exempt package facts for downstream maintenance roles
+  ansible.builtin.set_fact:
+    maint_effective_os_exempt_packages: "{{ (_maint_effective_exempts_json | from_json).os }}"
+    maint_effective_homebrew_exempt_formulae: "{{ (_maint_effective_exempts_json | from_json).hb_formulae }}"
+    maint_effective_homebrew_exempt_casks: "{{ (_maint_effective_exempts_json | from_json).hb_casks }}"
+    maint_effective_extra_exempt_packages: "{{ (_maint_effective_exempts_json | from_json).extra }}"
+
+- name: Report flagged risky package updates prominently
+  ansible.builtin.debug:
+    msg: >-
+      RISKY UPDATES FLAGGED on {{ inventory_hostname }}
+      ({{ maint_flagged_risky_updates | length }} matched;
+      action={{ maint_risky_update_action }},
+      override={{ maint_allow_risky_updates | default(false) | bool }}):
+      {{ maint_flagged_risky_updates }}
+  when: (maint_flagged_risky_updates | length) > 0
+
+- name: Fail host when risky updates are flagged and gate action is fail
+  ansible.builtin.fail:
+    msg: >-
+      Risky update gate blocked maintenance on {{ inventory_hostname }}.
+      Flagged packages: {{ maint_flagged_risky_updates }}.
+      Review the flagged versions and either add packages to maint_*_exempt_*,
+      run with -e maint_risky_update_action=skip, or override explicitly with
+      -e maint_allow_risky_updates=true.
+  when:
+    - maint_enforce_risky_gate | default(false) | bool
+    - (maint_flagged_risky_updates | length) > 0
+    - maint_risky_update_action == 'fail'
+    - not (maint_allow_risky_updates | default(false) | bool)
+
+- name: Note risky updates dynamically skipped for this run
+  ansible.builtin.debug:
+    msg: >-
+      Risky update action 'skip' active on {{ inventory_hostname }}:
+      dynamically exempted {{ maint_flagged_risky_updates | map(attribute='name') | unique | list | join(', ') }}
+      for this run.
+  when:
+    - maint_enforce_risky_gate | default(false) | bool
+    - (maint_flagged_risky_updates | length) > 0
+    - maint_risky_update_action == 'skip'
+    - not (maint_allow_risky_updates | default(false) | bool)
+
+- name: Warn and continue past risky updates when action is warn or overridden
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Proceeding past {{ maint_flagged_risky_updates | length }} flagged
+      risky update(s) on {{ inventory_hostname }}
+      (action={{ maint_risky_update_action }},
+      maint_allow_risky_updates={{ maint_allow_risky_updates | default(false) | bool }}).
+  when:
+    - maint_enforce_risky_gate | default(false) | bool
+    - (maint_flagged_risky_updates | length) > 0
+    - maint_risky_update_action == 'warn' or (maint_allow_risky_updates | default(false) | bool)

@@ -1,0 +1,23 @@
+profile: moderate
+
+exclude_paths:
+  - .gitea/
+  - .github/
+  - .pre-commit-config.yaml
+  - .yamllint
+  - flake.nix
+  - flake.lock
+  - plan.md
+  - docs/
+  - scripts/
+  - tests/
+  - reports/
+  - result/
+
+skip_list:
+  # All roles share a unified repo-wide maint_* variable namespace.
+  - var-naming[no-role-prefix]
+
+warn_list:
+  - experimental
+  - yaml[line-length]

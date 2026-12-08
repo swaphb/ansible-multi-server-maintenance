@@ -1,0 +1,23 @@
+---
+# Declare that a host runs a Gitea Actions runner (alone changes nothing)
+maint_gitea_runner_enabled: false
+
+# Permit Gitea runner inspection and controlled maintenance
+maint_gitea_runner_maintenance: false
+
+# Digest-pinned runner image reference required when updating (name@sha256:<64 hex>)
+maint_gitea_runner_image: ""
+
+# Pull digest-pinned runner image and restart the managed systemd unit
+maint_gitea_runner_update_image: false
+
+# Managed systemd unit and Docker container names
+maint_gitea_runner_service: gitea-runner
+maint_gitea_runner_container: gitea-runner
+
+# Optional operator-supplied drain/resume hooks (argv list or command string)
+maint_gitea_runner_drain_command: ""
+maint_gitea_runner_resume_command: ""
+
+# Explicit acknowledgement required to restart without a drain command
+maint_gitea_runner_allow_undrained: false

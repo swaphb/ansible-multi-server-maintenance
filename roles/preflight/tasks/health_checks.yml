@@ -1,0 +1,1045 @@
+---
+- name: Fail fast in preflight if control-node reboot policy is fail
+  ansible.builtin.assert:
+    that:
+      - not (
+          (maint_reboot | default(false) | bool)
+          and (maint_control_node_reboot_policy | default('defer') == 'fail')
+          and ((maint_detected_control_node | default(false) | bool)
+               or (maint_is_control_node_ancestor | default(false) | bool))
+        )
+    fail_msg: >-
+      Control-node protection triggered on {{ inventory_hostname }}:
+      maint_reboot=true with maint_control_node_reboot_policy=fail and host is
+      {{ 'the Ansible control node' if (maint_detected_control_node | default(false) | bool) else 'a hosting hypervisor ancestor of the control node' }}.
+  changed_when: false
+
+- name: Check whether any upstream dependency failed earlier in this run
+  ansible.builtin.set_fact:
+    _maint_failed_upstream_deps_json: >-
+      {%- set failed = [] -%}
+      {%- for dep in (maint_resolved_depends_on | default([])) -%}
+        {%- set dvars = hostvars.get(dep, {}) -%}
+        {%- if (dvars.get('maint_host_failed', false) | bool)
+               or ((dvars.get('maint_wave_started', false) | bool)
+                   and not (dvars.get('maint_wave_succeeded', false) | bool)) -%}
+          {%- set _ = failed.append(dep) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ failed | to_json }}
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | length) > 0
+
+- name: Parse failed upstream dependency list
+  ansible.builtin.set_fact:
+    _maint_failed_upstream_deps: "{{ _maint_failed_upstream_deps_json | from_json }}"
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | length) > 0
+
+- name: Abort host if any upstream dependency failed earlier in this run
+  ansible.builtin.assert:
+    that:
+      - (_maint_failed_upstream_deps | default([]) | length) == 0
+    fail_msg: >-
+      Aborting {{ inventory_hostname }} because upstream dependencies failed
+      earlier in this run: {{ _maint_failed_upstream_deps | default([]) | join(', ') }}.
+  changed_when: false
+  when:
+    - maint_dependency_abort_on_failure | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | length) > 0
+
+- name: Check upstream dependency reachability via ping
+  ansible.builtin.ping:
+  delegate_to: "{{ item }}"
+  become: false
+  check_mode: false
+  ignore_unreachable: true
+  failed_when: false
+  register: _maint_upstream_ping_res
+  loop: "{{ maint_resolved_depends_on | default([]) | difference([inventory_hostname]) }}"
+  when:
+    - maint_check_dependencies | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | difference([inventory_hostname]) | length) > 0
+
+- name: Verify all required upstream dependencies are reachable
+  ansible.builtin.assert:
+    that:
+      - >-
+        (_maint_upstream_ping_res.results | default([])
+         | selectattr('unreachable', 'defined')
+         | selectattr('unreachable', 'equalto', true)
+         | list | length) == 0
+      - >-
+        (_maint_upstream_ping_res.results | default([])
+         | selectattr('failed', 'defined')
+         | selectattr('failed', 'equalto', true)
+         | list | length) == 0
+    fail_msg: >-
+      One or more required upstream dependencies of {{ inventory_hostname }} are
+      unreachable: {{
+        (_maint_upstream_ping_res.results | default([])
+         | rejectattr('ping', 'defined')
+         | map(attribute='item')
+         | list) | join(', ')
+      }}.
+  changed_when: false
+  when:
+    - maint_check_dependencies | default(true) | bool
+    - (maint_resolved_depends_on | default([]) | difference([inventory_hostname]) | length) > 0
+
+- name: Check redundant upstream dependency group reachability (maint_depends_on_any)
+  ansible.builtin.ping:
+  delegate_to: "{{ item }}"
+  become: false
+  check_mode: false
+  ignore_unreachable: true
+  failed_when: false
+  register: _maint_upstream_any_ping_res
+  loop: "{{ maint_depends_on_any | default([]) | difference([inventory_hostname]) }}"
+  when:
+    - maint_check_dependencies | default(true) | bool
+    - (maint_depends_on_any | default([]) | difference([inventory_hostname]) | length) > 0
+
+- name: Verify at least one redundant upstream dependency is reachable
+  ansible.builtin.assert:
+    that:
+      - >-
+        (_maint_upstream_any_ping_res.results | default([])
+         | selectattr('ping', 'defined')
+         | list | length) > 0
+    fail_msg: >-
+      None of the redundant upstream dependencies in maint_depends_on_any for
+      {{ inventory_hostname }} are reachable:
+      {{ maint_depends_on_any | default([]) | join(', ') }}.
+  changed_when: false
+  when:
+    - maint_check_dependencies | default(true) | bool
+    - (maint_depends_on_any | default([]) | difference([inventory_hostname]) | length) > 0
+
+# ---------------------------------------------------------------------------
+# Raw-mode minimal read-only preflight path (Python-less Flatcar / Alpine)
+# ---------------------------------------------------------------------------
+- name: Run raw-mode preflight checks when maint_raw_mode is enabled
+  when: maint_raw_mode | default(false) | bool
+  block:
+    - name: Check root filesystem usage in raw mode
+      ansible.builtin.raw: df -P /
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_raw_df
+
+    - name: Check Flatcar update_engine_client status in raw mode
+      ansible.builtin.raw: update_engine_client -status
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_raw_flatcar_status
+      when: maint_effective_distro == 'flatcar'
+
+    - name: Parse root filesystem usage from raw-mode df output
+      ansible.builtin.set_fact:
+        _maint_raw_disk_usage_json: >-
+          {%- set lines = (_maint_raw_df.stdout | default('')).splitlines() -%}
+          {%- set res = {} -%}
+          {%- if lines | length >= 2 -%}
+            {%- set cols = lines[-1].split() -%}
+            {%- if cols | length >= 5 -%}
+              {%- set _ = res.update({'/': (cols[4] | replace('%', '') | int)}) -%}
+            {%- endif -%}
+          {%- endif -%}
+          {{ res | to_json }}
+
+    - name: Set preflight health facts from raw-mode inspection
+      ansible.builtin.set_fact:
+        maint_disk_usage: "{{ _maint_raw_disk_usage_json | from_json }}"
+        maint_failed_units: []
+        maint_time_sync_status: unknown
+        maint_pending_updates: []
+        maint_all_pending_candidates: []
+        maint_stale_services: []
+        maint_reboot_required: >-
+          {{
+            (maint_effective_distro == 'flatcar')
+            and ('UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_raw_flatcar_status.stdout | default('')))
+          }}
+        maint_reboot_reason: >-
+          {{
+            'UPDATE_STATUS_UPDATED_NEED_REBOOT'
+            if ((maint_effective_distro == 'flatcar')
+                and ('UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_raw_flatcar_status.stdout | default(''))))
+            else 'none'
+          }}
+
+    - name: Assert raw-mode root disk usage is below failure threshold when mutating
+      ansible.builtin.assert:
+        that:
+          - (maint_disk_usage.get('/', 0) | int) < (maint_disk_fail_pct | int)
+        fail_msg: >-
+          Root filesystem usage on {{ inventory_hostname }} is
+          {{ maint_disk_usage.get('/', 0) }}% (>= {{ maint_disk_fail_pct }}% threshold).
+      changed_when: false
+      when: maint_apply_updates | default(false) | bool or maint_stage_update | default(false) | bool
+
+# ---------------------------------------------------------------------------
+# Standard (Python-capable) read-only preflight checks
+# ---------------------------------------------------------------------------
+- name: Run standard read-only preflight health checks
+  when: not (maint_raw_mode | default(false) | bool)
+  block:
+    - name: Determine filesystems to check for free space
+      ansible.builtin.set_fact:
+        _maint_disk_mounts: >-
+          {{
+            ['/', '/var']
+            + (['/boot']
+               if (not (maint_effective_is_lxc | default(false) | bool)
+                   and not (maint_is_immutable | default(false) | bool)
+                   and maint_effective_distro != 'macos')
+               else [])
+          }}
+
+    - name: Inspect filesystem capacity via df -P
+      ansible.builtin.command:
+        argv:
+          - df
+          - -P
+          - "{{ item }}"
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_df_results
+      loop: "{{ _maint_disk_mounts }}"
+
+    - name: Parse filesystem capacity percentages
+      ansible.builtin.set_fact:
+        _maint_disk_report_json: >-
+          {%- set usage = {} -%}
+          {%- set warns = [] -%}
+          {%- set fails = [] -%}
+          {%- for r in _maint_df_results.results | default([]) -%}
+            {%- if (r.rc | default(1)) == 0 and (r.stdout_lines | default([]) | length) >= 2 -%}
+              {%- set cols = r.stdout_lines[-1].split() -%}
+              {%- if cols | length >= 5 -%}
+                {%- set pct = cols[4] | replace('%', '') | int -%}
+                {%- set _ = usage.update({r.item: pct}) -%}
+                {%- if pct >= (maint_disk_fail_pct | int) -%}
+                  {%- set _ = fails.append(r.item ~ '=' ~ (pct | string) ~ '%') -%}
+                {%- elif pct >= (maint_disk_warn_pct | int) -%}
+                  {%- set _ = warns.append(r.item ~ '=' ~ (pct | string) ~ '%') -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ {'usage': usage, 'warns': warns, 'fails': fails} | to_json }}
+
+    - name: Publish disk capacity facts
+      ansible.builtin.set_fact:
+        maint_disk_usage: "{{ (_maint_disk_report_json | from_json).usage }}"
+        _maint_disk_warnings: "{{ (_maint_disk_report_json | from_json).warns }}"
+        _maint_disk_failures: "{{ (_maint_disk_report_json | from_json).fails }}"
+
+    - name: Warn when filesystem usage meets or exceeds warning threshold
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: High disk usage on {{ inventory_hostname }}
+          (warn >= {{ maint_disk_warn_pct }}%):
+          {{ (_maint_disk_warnings + _maint_disk_failures) | join(', ') }}
+      when: ((_maint_disk_warnings | length) + (_maint_disk_failures | length)) > 0
+
+    - name: Fail before patching when filesystem usage meets or exceeds critical threshold
+      ansible.builtin.assert:
+        that:
+          - (_maint_disk_failures | length) == 0
+        fail_msg: >-
+          Disk usage on {{ inventory_hostname }} exceeds safety threshold
+          ({{ maint_disk_fail_pct }}%): {{ _maint_disk_failures | join(', ') }}.
+          Free space before applying updates.
+      changed_when: false
+      when: maint_apply_updates | default(false) | bool or maint_stage_update | default(false) | bool
+
+    # Failed units (systemd or OpenRC; skipped on macOS)
+    - name: Check failed systemd units on systemd Linux hosts
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --failed
+          - --no-legend
+          - --no-pager
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_systemd_failed_res
+      when: maint_effective_distro not in ['alpine', 'macos']
+
+    - name: Check crashed OpenRC services on Alpine hosts
+      ansible.builtin.command:
+        argv:
+          - rc-status
+          - --crashed
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_openrc_crashed_res
+      when: maint_effective_distro == 'alpine'
+
+    - name: Parse failed units list
+      ansible.builtin.set_fact:
+        _maint_failed_units_json: >-
+          {%- set units = [] -%}
+          {%- if maint_effective_distro == 'alpine' -%}
+            {%- for line in (_maint_openrc_crashed_res.stdout_lines | default([])) -%}
+              {%- set cleaned = line | trim -%}
+              {%- if cleaned | length > 0 -%}
+                {%- set _ = units.append(cleaned) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- elif maint_effective_distro != 'macos' -%}
+            {%- for line in (_maint_systemd_failed_res.stdout_lines | default([])) -%}
+              {%- set cleaned = line | regex_replace('^[^A-Za-z0-9@._-]+', '') | trim -%}
+              {%- if cleaned | length > 0 -%}
+                {%- set _ = units.append(cleaned.split()[0]) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ units | to_json }}
+
+    - name: Record failed units fact
+      ansible.builtin.set_fact:
+        maint_failed_units: "{{ _maint_failed_units_json | from_json }}"
+
+    # Time sync status
+    - name: Check time synchronization via timedatectl on systemd hosts
+      ansible.builtin.command:
+        argv:
+          - timedatectl
+          - show
+          - -p
+          - NTPSynchronized
+          - --value
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_timedatectl_res
+      when: maint_effective_distro not in ['alpine', 'macos']
+
+    - name: Check time synchronization fallback via chronyc
+      ansible.builtin.command:
+        argv:
+          - chronyc
+          - tracking
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_chronyc_res
+      when:
+        - maint_effective_distro != 'macos'
+        - (_maint_timedatectl_res is not defined) or ((_maint_timedatectl_res.rc | default(1)) != 0)
+
+    - name: Set time synchronization status fact
+      ansible.builtin.set_fact:
+        maint_time_sync_status: >-
+          {%- if maint_effective_distro == 'macos' -%}
+            n/a
+          {%- elif (_maint_timedatectl_res is defined) and ((_maint_timedatectl_res.rc | default(1)) == 0) -%}
+            {{ 'synchronized' if ((_maint_timedatectl_res.stdout | default('') | trim | lower) == 'yes') else 'unsynchronized' }}
+          {%- elif (_maint_chronyc_res is defined) and ((_maint_chronyc_res.rc | default(1)) == 0) -%}
+            {{ 'synchronized' if ('Leap status     : Normal' in (_maint_chronyc_res.stdout | default(''))) else 'unsynchronized' }}
+          {%- else -%}
+            unknown
+          {%- endif -%}
+
+    # -----------------------------------------------------------------------
+    # Distro-specific pending updates, reboot-required, and stale services
+    # -----------------------------------------------------------------------
+    - name: Inspect pending updates, reboot status, and stale services on Debian
+      when: maint_effective_distro == 'debian'
+      block:
+        - name: List upgradable APT packages
+          ansible.builtin.command:
+            argv:
+              - apt
+              - list
+              - --upgradable
+          environment:
+            LC_ALL: C
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_apt_upgradable
+
+        - name: Check /var/run/reboot-required marker
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          check_mode: false
+          register: _maint_deb_reboot_stat
+
+        - name: Inspect needrestart batch output when installed
+          ansible.builtin.command:
+            argv:
+              - needrestart
+              - -b
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_deb_needrestart
+
+        - name: Parse Debian preflight update and reboot facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set pkgs = [] -%}
+              {%- for line in (_maint_apt_upgradable.stdout_lines | default([])) -%}
+                {%- if '/' in line and '[upgradable from:' in line -%}
+                  {%- set name = line.split('/')[0] | trim -%}
+                  {%- set parts = line.split() -%}
+                  {%- set cand = parts[1] if (parts | length > 1) else '' -%}
+                  {%- set inst = line.split('[upgradable from:')[1] | replace(']', '') | trim -%}
+                  {%- set _ = pkgs.append({'name': name, 'installed_version': inst, 'candidate_version': cand, 'scope': 'os'}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set stale = [] -%}
+              {%- set nr_kernel = namespace(reboot=false) -%}
+              {%- if (_maint_deb_needrestart.rc | default(1)) == 0 -%}
+                {%- for line in (_maint_deb_needrestart.stdout_lines | default([])) -%}
+                  {%- if line.startswith('NEEDRESTART-SVC:') -%}
+                    {%- set svc = line.split(':', 1)[1] | trim -%}
+                    {%- if svc | length > 0 and svc not in stale -%}
+                      {%- set _ = stale.append(svc) -%}
+                    {%- endif -%}
+                  {%- elif line.startswith('NEEDRESTART-KSTA:') and not (maint_effective_is_lxc | default(false) | bool) -%}
+                    {%- if (line.split(':', 1)[1] | trim) == '3' -%}
+                      {%- set nr_kernel.reboot = true -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- set rb_file = _maint_deb_reboot_stat.stat.exists | default(false) -%}
+              {%- set rb = rb_file or nr_kernel.reboot -%}
+              {%- set reason = '/var/run/reboot-required' if rb_file else ('needrestart kernel mismatch' if nr_kernel.reboot else 'none') -%}
+              {{ {'pending': pkgs, 'reboot_required': rb, 'reboot_reason': reason, 'stale_services': stale | sort} | to_json }}
+
+    - name: Inspect pending updates, reboot status, and stale services on RedHat
+      when: maint_effective_distro == 'redhat'
+      block:
+        - name: Check available DNF package updates
+          ansible.builtin.command:
+            argv:
+              - dnf
+              - check-update
+              - --quiet
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_dnf_check_update
+
+        - name: Query installed RPM package versions
+          ansible.builtin.command:
+            argv:
+              - rpm
+              - -qa
+              - --qf
+              - "%{NAME} %{EVR}\n"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_rpm_installed
+
+        - name: Check reboot-required status via needs-restarting -r
+          ansible.builtin.command:
+            argv:
+              - needs-restarting
+              - -r
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_rh_needs_reboot
+
+        - name: Check stale services via needs-restarting -s
+          ansible.builtin.command:
+            argv:
+              - needs-restarting
+              - -s
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_rh_stale_svcs
+
+        - name: Parse RedHat preflight update and reboot facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set inst_map = {} -%}
+              {%- for line in (_maint_rpm_installed.stdout_lines | default([])) -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length >= 2 -%}
+                  {%- set _ = inst_map.update({parts[0]: parts[1]}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set pkgs = [] -%}
+              {%- for line in (_maint_dnf_check_update.stdout_lines | default([])) -%}
+                {%- set parts = line.split() -%}
+                {%- if (parts | length) == 3 and '.' in parts[0] and not line.startswith('Obsoleting') and not line.startswith('Security:') -%}
+                  {%- set pkg_name = parts[0].rsplit('.', 1)[0] -%}
+                  {%- set _ = pkgs.append({
+                    'name': pkg_name,
+                    'installed_version': inst_map.get(pkg_name, ''),
+                    'candidate_version': parts[1],
+                    'scope': 'os'
+                  }) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set rb = ((_maint_rh_needs_reboot.rc | default(0)) == 1) -%}
+              {%- set stale = (_maint_rh_stale_svcs.stdout_lines | default([])) | map('trim') | reject('equalto', '') | unique | sort | list -%}
+              {{ {
+                'pending': pkgs,
+                'reboot_required': rb,
+                'reboot_reason': 'needs-restarting -r' if rb else 'none',
+                'stale_services': stale
+              } | to_json }}
+
+    - name: Inspect pending updates, reboot status, and stale services on SUSE
+      when: maint_effective_distro == 'suse'
+      block:
+        - name: List pending Zypper updates
+          ansible.builtin.command:
+            argv:
+              - zypper
+              - --non-interactive
+              - --no-refresh
+              - list-updates
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_zypper_list
+
+        - name: Check SUSE reboot requirement via zypper needs-rebooting
+          ansible.builtin.command:
+            argv:
+              - zypper
+              - needs-rebooting
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_zypper_reboot
+
+        - name: Check stale services via zypper ps -s
+          ansible.builtin.command:
+            argv:
+              - zypper
+              - ps
+              - -s
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_zypper_ps
+
+        - name: Parse SUSE preflight update and reboot facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set pkgs = [] -%}
+              {%- for line in (_maint_zypper_list.stdout_lines | default([])) -%}
+                {%- if '|' in line and line.strip().startswith('v') -%}
+                  {%- set cols = line.split('|') | map('trim') | list -%}
+                  {%- if cols | length >= 5 -%}
+                    {%- set _ = pkgs.append({
+                      'name': cols[2],
+                      'installed_version': cols[3],
+                      'candidate_version': cols[4],
+                      'scope': 'os'
+                    }) -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set stale = [] -%}
+              {%- for line in (_maint_zypper_ps.stdout_lines | default([])) -%}
+                {%- if '|' in line and not line.strip().startswith('PID') and not line.strip().startswith('---') -%}
+                  {%- set cols = line.split('|') | map('trim') | list -%}
+                  {%- if cols | length >= 4 and (cols[3] | length > 0) and cols[3] not in stale -%}
+                    {%- set _ = stale.append(cols[3]) -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set rb = ((_maint_zypper_reboot.rc | default(0)) == 102) -%}
+              {{ {
+                'pending': pkgs,
+                'reboot_required': rb,
+                'reboot_reason': 'zypper needs-rebooting' if rb else 'none',
+                'stale_services': stale | sort
+              } | to_json }}
+
+    - name: Inspect pending updates and kernel status on Arch Linux
+      when: maint_effective_distro == 'arch'
+      block:
+        - name: List pending Pacman updates
+          ansible.builtin.command:
+            argv:
+              - pacman
+              - -Qu
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_pacman_qu
+
+        - name: Check running kernel module directory on Arch Linux
+          ansible.builtin.stat:
+            path: "/usr/lib/modules/{{ maint_kernel_version }}"
+          check_mode: false
+          register: _maint_arch_kmod_stat
+          when: not (maint_effective_is_lxc | default(false) | bool)
+
+        - name: Parse Arch Linux preflight update and reboot facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set pkgs = [] -%}
+              {%- for line in (_maint_pacman_qu.stdout_lines | default([])) -%}
+                {%- set parts = line.split() -%}
+                {%- if parts | length >= 4 and parts[2] == '->' -%}
+                  {%- set _ = pkgs.append({
+                    'name': parts[0],
+                    'installed_version': parts[1],
+                    'candidate_version': parts[3],
+                    'scope': 'os'
+                  }) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set rb = (not (maint_effective_is_lxc | default(false) | bool)) and (not (_maint_arch_kmod_stat.stat.exists | default(true))) -%}
+              {{ {
+                'pending': pkgs,
+                'reboot_required': rb,
+                'reboot_reason': 'running kernel modules replaced' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Inspect pending updates and kernel status on Alpine Linux
+      when: maint_effective_distro == 'alpine'
+      block:
+        - name: List pending APK updates
+          ansible.builtin.command:
+            argv:
+              - apk
+              - version
+              - -l
+              - "<"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_apk_ver
+
+        - name: Check running kernel module directory on Alpine Linux
+          ansible.builtin.stat:
+            path: "/lib/modules/{{ maint_kernel_version }}"
+          check_mode: false
+          register: _maint_alpine_kmod_stat
+          when: not (maint_effective_is_lxc | default(false) | bool)
+
+        - name: Parse Alpine Linux preflight update and reboot facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set pkgs = [] -%}
+              {%- for line in (_maint_apk_ver.stdout_lines | default([])) -%}
+                {%- if ' < ' in line -%}
+                  {%- set left = line.split(' < ')[0] | trim -%}
+                  {%- set right = line.split(' < ')[1] | trim -%}
+                  {%- set nv_parts = left.rsplit('-', 2) -%}
+                  {%- set pkg_name = nv_parts[0] if (nv_parts | length >= 3) else left -%}
+                  {%- set inst_ver = (nv_parts[1] ~ '-' ~ nv_parts[2]) if (nv_parts | length >= 3) else '' -%}
+                  {%- set _ = pkgs.append({
+                    'name': pkg_name,
+                    'installed_version': inst_ver,
+                    'candidate_version': right,
+                    'scope': 'os'
+                  }) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set rb = (not (maint_effective_is_lxc | default(false) | bool)) and (not (_maint_alpine_kmod_stat.stat.exists | default(true))) -%}
+              {{ {
+                'pending': pkgs,
+                'reboot_required': rb,
+                'reboot_reason': 'running kernel modules replaced' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Inspect Flatcar update_engine_client status
+      when: maint_effective_distro == 'flatcar'
+      block:
+        - name: Query Flatcar update_engine_client status
+          ansible.builtin.command:
+            argv:
+              - update_engine_client
+              - -status
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_flatcar_uec
+
+        - name: Parse Flatcar preflight update facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set rb = 'UPDATE_STATUS_UPDATED_NEED_REBOOT' in (_maint_flatcar_uec.stdout | default('')) -%}
+              {{ {
+                'pending': [],
+                'reboot_required': rb,
+                'reboot_reason': 'UPDATE_STATUS_UPDATED_NEED_REBOOT' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Inspect Fedora CoreOS rpm-ostree status
+      when: maint_effective_distro == 'fedora_coreos'
+      block:
+        - name: Query rpm-ostree status JSON
+          ansible.builtin.command:
+            argv:
+              - rpm-ostree
+              - status
+              - --json
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_ostree_status
+
+        - name: Parse Fedora CoreOS preflight update facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set ostree_ok = ((_maint_ostree_status.rc | default(1)) == 0)
+                  and ((_maint_ostree_status.stdout | default('') | trim | length) > 0) -%}
+              {%- set parsed = (_maint_ostree_status.stdout | from_json) if ostree_ok else {} -%}
+              {%- set deps = parsed.get('deployments', []) -%}
+              {%- set rb = (deps | length > 1) and (not (deps[0].get('booted', true) | bool)) -%}
+              {{ {
+                'pending': [],
+                'reboot_required': rb,
+                'reboot_reason': 'staged rpm-ostree deployment pending reboot' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Inspect openSUSE MicroOS transactional-update status
+      when: maint_effective_distro == 'microos'
+      block:
+        - name: Query transactional-update status
+          ansible.builtin.command:
+            argv:
+              - transactional-update
+              - status
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_microos_status
+
+        - name: Parse openSUSE MicroOS preflight update facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set out = _maint_microos_status.stdout | default('') | lower -%}
+              {%- set rb = ('reboot' in out) or ('pending' in out) -%}
+              {{ {
+                'pending': [],
+                'reboot_required': rb,
+                'reboot_reason': 'pending transactional-update snapshot' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Inspect macOS softwareupdate status
+      when: maint_effective_distro == 'macos'
+      block:
+        - name: List pending macOS software updates
+          ansible.builtin.command:
+            argv:
+              - softwareupdate
+              - --list
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_macos_swupdate
+
+        - name: Parse macOS preflight update facts
+          ansible.builtin.set_fact:
+            _maint_os_preflight_json: >-
+              {%- set out = (_maint_macos_swupdate.stdout | default('')) ~ '\n' ~ (_maint_macos_swupdate.stderr | default('')) -%}
+              {%- set pkgs = [] -%}
+              {%- for line in out.splitlines() -%}
+                {%- if line.strip().startswith('* Label:') -%}
+                  {%- set lbl = line.split('Label:', 1)[1] | trim -%}
+                  {%- set _ = pkgs.append({'name': lbl, 'installed_version': '', 'candidate_version': lbl, 'scope': 'os'}) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set rb = 'Restart: Recommended' in out -%}
+              {{ {
+                'pending': pkgs,
+                'reboot_required': rb,
+                'reboot_reason': 'macOS softwareupdate restart recommended' if rb else 'none',
+                'stale_services': []
+              } | to_json }}
+
+    - name: Publish OS preflight update facts
+      ansible.builtin.set_fact:
+        maint_pending_updates: "{{ (_maint_os_preflight_json | from_json).pending }}"
+        maint_reboot_required: "{{ (_maint_os_preflight_json | from_json).reboot_required | bool }}"
+        maint_reboot_reason: "{{ (_maint_os_preflight_json | from_json).reboot_reason }}"
+        maint_stale_services: "{{ (_maint_os_preflight_json | from_json).stale_services }}"
+
+    # -----------------------------------------------------------------------
+    # Optional Homebrew read-only inspection
+    # -----------------------------------------------------------------------
+    - name: Inspect Homebrew outdated formulae and casks when enabled
+      when: maint_homebrew_enabled | default(false) | bool
+      block:
+        - name: Locate Homebrew binary in standard locations
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          check_mode: false
+          register: _maint_brew_stat_res
+          loop: >-
+            {{
+              ([maint_homebrew_bin] if (maint_homebrew_bin | default('') | length > 0) else [])
+              + [
+                '/opt/homebrew/bin/brew',
+                '/usr/local/bin/brew',
+                '/home/linuxbrew/.linuxbrew/bin/brew',
+                (ansible_facts.get('env', {}).get('HOME', '/root') ~ '/.linuxbrew/bin/brew')
+              ]
+            }}
+
+        - name: Resolve detected Homebrew binary path
+          ansible.builtin.set_fact:
+            maint_detected_homebrew_bin: >-
+              {{
+                (_maint_brew_stat_res.results
+                 | selectattr('stat.exists', 'equalto', true)
+                 | map(attribute='item')
+                 | list
+                 | first) | default('')
+              }}
+            maint_detected_homebrew_owner: >-
+              {{
+                (_maint_brew_stat_res.results
+                 | selectattr('stat.exists', 'equalto', true)
+                 | map(attribute='stat.pw_name')
+                 | list
+                 | first) | default(ansible_user | default(''))
+              }}
+
+        - name: Query Homebrew outdated packages in read-only mode
+          ansible.builtin.command:
+            argv:
+              - "{{ maint_detected_homebrew_bin }}"
+              - outdated
+              - --json=v2
+          become: >-
+            {{
+              (maint_homebrew_user | default(maint_detected_homebrew_owner, true) | length > 0)
+              and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
+            }}
+          become_user: "{{ maint_homebrew_user | default(maint_detected_homebrew_owner, true) }}"
+          environment:
+            HOMEBREW_NO_AUTO_UPDATE: "1"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_brew_outdated_res
+          when: (maint_detected_homebrew_bin | default('') | length) > 0
+
+        - name: Run optional read-only brew doctor check
+          ansible.builtin.command:
+            argv:
+              - "{{ maint_detected_homebrew_bin }}"
+              - doctor
+          become: >-
+            {{
+              (maint_homebrew_user | default(maint_detected_homebrew_owner, true) | length > 0)
+              and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
+            }}
+          become_user: "{{ maint_homebrew_user | default(maint_detected_homebrew_owner, true) }}"
+          environment:
+            HOMEBREW_NO_AUTO_UPDATE: "1"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_brew_doctor_res
+          when:
+            - maint_homebrew_doctor_check | default(false) | bool
+            - (maint_detected_homebrew_bin | default('') | length) > 0
+
+        - name: Warn when brew doctor reports issues
+          ansible.builtin.debug:
+            msg: "WARNING: brew doctor reported warnings on {{ inventory_hostname }} (rc={{ _maint_brew_doctor_res.rc }})."
+          when:
+            - _maint_brew_doctor_res is defined
+            - not (_maint_brew_doctor_res.skipped | default(false))
+            - (_maint_brew_doctor_res.rc | default(0)) != 0
+
+        - name: Parse Homebrew outdated candidates
+          ansible.builtin.set_fact:
+            _maint_homebrew_candidates_json: >-
+              {%- set parsed = (_maint_brew_outdated_res.stdout | from_json)
+                  if (_maint_brew_outdated_res is defined
+                      and not (_maint_brew_outdated_res.skipped | default(false))
+                      and (_maint_brew_outdated_res.rc | default(1)) == 0
+                      and (_maint_brew_outdated_res.stdout | default('') | trim | length > 0))
+                  else {} -%}
+              {%- set cands = [] -%}
+              {%- for f in parsed.get('formulae', []) -%}
+                {%- set inst_list = f.get('installed_versions', []) -%}
+                {%- set _ = cands.append({
+                  'name': f.get('name', ''),
+                  'installed_version': inst_list[-1] if (inst_list | length > 0) else '',
+                  'candidate_version': f.get('current_version', '') | string,
+                  'scope': 'homebrew',
+                  'kind': 'formula'
+                }) -%}
+              {%- endfor -%}
+              {%- for c in parsed.get('casks', []) -%}
+                {%- set inst_list = c.get('installed_versions', []) -%}
+                {%- set inst_val = inst_list[-1] if (inst_list is sequence and inst_list is not string and inst_list | length > 0) else (inst_list | string) -%}
+                {%- set _ = cands.append({
+                  'name': c.get('name', ''),
+                  'installed_version': inst_val,
+                  'candidate_version': c.get('current_version', '') | string,
+                  'scope': 'homebrew',
+                  'kind': 'cask'
+                }) -%}
+              {%- endfor -%}
+              {{ cands | to_json }}
+
+    # -----------------------------------------------------------------------
+    # Optional inspectable extra package managers (npm, pip venvs)
+    # -----------------------------------------------------------------------
+    - name: Inspect outdated npm global packages when extra_packages enabled
+      ansible.builtin.command:
+        argv:
+          - npm
+          - outdated
+          - -g
+          - --json
+      become: false
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_npm_outdated_res
+      when:
+        - maint_extra_packages_enabled | default(false) | bool
+        - ((maint_npm_packages | default([]) | length) > 0) or (maint_npm_update_all_global | default(false) | bool)
+
+    - name: Inspect outdated pip venv packages when extra_packages enabled
+      ansible.builtin.command:
+        argv:
+          - "{{ item }}/bin/pip"
+          - list
+          - --outdated
+          - --format=json
+      become: false
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      register: _maint_pip_outdated_res
+      loop: >-
+        {{
+          maint_pip_packages | default([])
+          | selectattr('venv', 'defined')
+          | map(attribute='venv')
+          | unique
+          | list
+        }}
+      when:
+        - maint_extra_packages_enabled | default(false) | bool
+        - (maint_pip_packages | default([]) | length) > 0
+
+    - name: Combine OS, Homebrew, and inspectable extra pending candidates
+      ansible.builtin.set_fact:
+        _maint_all_candidates_json: >-
+          {%- set all_cands = (maint_pending_updates | default([])) | list -%}
+          {%- if _maint_homebrew_candidates_json is defined -%}
+            {%- for hc in (_maint_homebrew_candidates_json | from_json) -%}
+              {%- set _ = all_cands.append(hc) -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- if _maint_npm_outdated_res is defined
+                 and not (_maint_npm_outdated_res.skipped | default(false))
+                 and (_maint_npm_outdated_res.stdout | default('') | trim).startswith('{') -%}
+            {%- set npm_map = _maint_npm_outdated_res.stdout | from_json -%}
+            {%- for pkg_name, info in npm_map.items() -%}
+              {%- if info is mapping -%}
+                {%- set _ = all_cands.append({
+                  'name': pkg_name,
+                  'installed_version': info.get('current', '') | string,
+                  'candidate_version': info.get('latest', info.get('wanted', '')) | string,
+                  'scope': 'npm'
+                }) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {%- if _maint_pip_outdated_res is defined and _maint_pip_outdated_res.results is defined -%}
+            {%- for r in _maint_pip_outdated_res.results -%}
+              {%- if not (r.skipped | default(false))
+                     and (r.rc | default(1)) == 0
+                     and (r.stdout | default('') | trim).startswith('[') -%}
+                {%- for p in (r.stdout | from_json) -%}
+                  {%- set _ = all_cands.append({
+                    'name': p.get('name', ''),
+                    'installed_version': p.get('version', '') | string,
+                    'candidate_version': p.get('latest_version', '') | string,
+                    'scope': 'pip'
+                  }) -%}
+                {%- endfor -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {{ all_cands | to_json }}
+
+    - name: Publish combined pending package candidate list
+      ansible.builtin.set_fact:
+        maint_all_pending_candidates: "{{ _maint_all_candidates_json | from_json }}"
+
+    # -----------------------------------------------------------------------
+    # Optional Gitea runner read-only inspection (never touches runner.env)
+    # -----------------------------------------------------------------------
+    - name: Inspect Gitea runner service and container state when enabled
+      when: maint_gitea_runner_enabled | default(false) | bool
+      block:
+        - name: Check Gitea runner systemd service state
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - is-active
+              - "{{ maint_gitea_runner_service }}"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_gitea_svc_status
+
+        - name: Check Gitea runner container status and image without reading env
+          ansible.builtin.command:
+            argv:
+              - docker
+              - inspect
+              - --format
+              - "{{ '{{.State.Status}} {{.Config.Image}}' }}"
+              - "{{ maint_gitea_runner_container }}"
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          register: _maint_gitea_ctr_status
+
+        - name: Record Gitea runner preflight summary fact
+          ansible.builtin.set_fact:
+            maint_gitea_runner_preflight_status: >-
+              service={{ _maint_gitea_svc_status.stdout | default('unknown') | trim }},
+              container={{ _maint_gitea_ctr_status.stdout | default('unavailable') | trim }}
+
+- name: Emit concise per-host preflight report
+  ansible.builtin.debug:
+    msg: >-
+      Preflight [{{ inventory_hostname }}]:
+      distro={{ maint_effective_distro }} ({{ maint_os_version }}),
+      kernel={{ maint_kernel_version }},
+      lxc={{ maint_effective_is_lxc }},
+      control_node={{ maint_detected_control_node | default(false) }},
+      disk={{ maint_disk_usage | default({}) }},
+      time_sync={{ maint_time_sync_status | default('unknown') }},
+      failed_units={{ maint_failed_units | default([]) | length }},
+      pending_os_updates={{ maint_pending_updates | default([]) | length }},
+      reboot_required={{ maint_reboot_required | default(false) }} ({{ maint_reboot_reason | default('none') }}),
+      stale_services={{ maint_stale_services | default([]) | length }}{{
+        (', gitea_runner=(' ~ maint_gitea_runner_preflight_status ~ ')')
+        if (maint_gitea_runner_preflight_status is defined)
+        else ''
+      }}

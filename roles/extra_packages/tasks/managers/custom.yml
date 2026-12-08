@@ -1,0 +1,180 @@
+---
+# Generic safe custom updaters (argv lists only, never shell strings)
+
+- name: Validate custom updater definitions
+  ansible.builtin.assert:
+    that:
+      - item is mapping
+      - item.name is defined and (item.name | string | trim | length > 0)
+      - item.argv is defined
+      - item.argv is sequence
+      - item.argv is not string
+      - item.argv | length > 0
+      - >-
+        (item.check_argv is not defined)
+        or (
+          (item.check_argv is sequence)
+          and (item.check_argv is not string)
+          and (item.check_argv | length > 0)
+        )
+    fail_msg: >-
+      Each entry in maint_custom_updaters must be a mapping with a non-empty 'name'
+      and a non-empty list 'argv' (and optional non-empty list 'check_argv').
+  loop: "{{ maint_custom_updaters }}"
+  loop_control:
+    label: "{{ item.name | default('unnamed-custom-updater') }}"
+
+- name: Check optional check_bin prerequisites for custom updaters
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - sh
+      - "{{ item.check_bin }}"
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  loop: "{{ maint_custom_updaters }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: extra_packages_custom_bin_checks
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  become: >-
+    {{
+      (item.become | default(false) | bool)
+      or (
+        ((item.user | default(maint_extra_pkg_user)) | string)
+        != (ansible_user | default(ansible_user_id) | string)
+      )
+    }}
+  become_user: >-
+    {{
+      (item.user | default(maint_extra_pkg_user))
+      if (
+        not (item.become | default(false) | bool)
+        and (
+          ((item.user | default(maint_extra_pkg_user)) | string)
+          != (ansible_user | default(ansible_user_id) | string)
+        )
+      )
+      else (item.user if (item.user is defined and (item.become | default(false) | bool)) else omit)
+    }}
+  when:
+    - item.check_bin is defined
+    - item.check_bin | string | trim | length > 0
+
+- name: Warn when a custom updater check_bin is missing and action is warn
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Binary '{{ item.item.check_bin }}' for custom updater
+      '{{ item.item.name }}' was not found in PATH; skipping updater.
+  loop: "{{ extra_packages_custom_bin_checks.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when:
+    - not (item.skipped | default(false))
+    - item.rc | default(0) != 0
+    - maint_extra_pkg_missing_manager_action == 'warn'
+
+- name: Fail when a custom updater check_bin is missing and action is fail
+  ansible.builtin.fail:
+    msg: >-
+      Binary '{{ item.item.check_bin }}' for custom updater '{{ item.item.name }}'
+      was not found in PATH and maint_extra_pkg_missing_manager_action is 'fail'.
+  loop: "{{ extra_packages_custom_bin_checks.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when:
+    - not (item.skipped | default(false))
+    - item.rc | default(0) != 0
+    - maint_extra_pkg_missing_manager_action == 'fail'
+
+- name: Collect custom updaters whose prerequisites are satisfied
+  ansible.builtin.set_fact:
+    extra_packages_custom_ready: >-
+      {%- set ready = [] -%}
+      {%- for res in extra_packages_custom_bin_checks.results | default([]) -%}
+        {%- if (res.skipped | default(false)) or (res.rc | default(0) == 0) -%}
+          {%- set _ = ready.append(res.item) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ready }}
+
+- name: Run check_argv commands for custom updaters in check mode
+  ansible.builtin.command:
+    argv: "{{ item.check_argv }}"
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  loop: "{{ extra_packages_custom_ready }}"
+  loop_control:
+    label: "{{ item.name }}"
+  check_mode: false
+  changed_when: false
+  no_log: true
+  become: >-
+    {{
+      (item.become | default(false) | bool)
+      or (
+        ((item.user | default(maint_extra_pkg_user)) | string)
+        != (ansible_user | default(ansible_user_id) | string)
+      )
+    }}
+  become_user: >-
+    {{
+      (item.user | default(maint_extra_pkg_user))
+      if (
+        not (item.become | default(false) | bool)
+        and (
+          ((item.user | default(maint_extra_pkg_user)) | string)
+          != (ansible_user | default(ansible_user_id) | string)
+        )
+      )
+      else (item.user if (item.user is defined and (item.become | default(false) | bool)) else omit)
+    }}
+  when:
+    - ansible_check_mode
+    - item.check_argv is defined
+
+- name: Report custom updaters skipped in check mode when no check_argv is defined
+  ansible.builtin.debug:
+    msg: "[check mode] Skipping custom updater '{{ item.name }}' (no check_argv defined)."
+  loop: "{{ extra_packages_custom_ready }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - ansible_check_mode
+    - item.check_argv is not defined
+
+- name: Execute custom updaters via argv
+  ansible.builtin.command:
+    argv: "{{ item.argv }}"
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  loop: "{{ extra_packages_custom_ready }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+  no_log: true
+  become: >-
+    {{
+      (item.become | default(false) | bool)
+      or (
+        ((item.user | default(maint_extra_pkg_user)) | string)
+        != (ansible_user | default(ansible_user_id) | string)
+      )
+    }}
+  become_user: >-
+    {{
+      (item.user | default(maint_extra_pkg_user))
+      if (
+        not (item.become | default(false) | bool)
+        and (
+          ((item.user | default(maint_extra_pkg_user)) | string)
+          != (ansible_user | default(ansible_user_id) | string)
+        )
+      )
+      else (item.user if (item.user is defined and (item.become | default(false) | bool)) else omit)
+    }}
+  when: not ansible_check_mode

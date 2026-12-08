@@ -1,0 +1,21 @@
+# Alpine Linux group defaults.
+# Copy to group_vars/alpine.yml (gitignored) to customize.
+
+maint_distro_profile: alpine
+ansible_user: alpine
+
+# Alpine apk upgrades the full system; map security mode only when explicitly allowed
+maint_alpine_allow_full_upgrade: false
+
+# Set true on minimal Alpine installations without python3 for raw preflight checks
+maint_raw_mode: false
+
+# OS packages pinned/filtered during apk upgrade
+maint_os_exempt_packages: []
+
+# Optional apk cache cleanup (opt-in)
+maint_cleanup_pkg_cache: false
+
+# OpenRC services asserted healthy in playbooks/verify.yml
+maint_verify_services:
+  - sshd

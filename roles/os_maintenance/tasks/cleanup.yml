@@ -1,0 +1,166 @@
+---
+# All cleanup operations are strictly opt-in (disabled by default).
+
+# ---------------------------------------------------------------------------
+# 1. Package autoremove
+# ---------------------------------------------------------------------------
+- name: Autoremove unused APT packages on Debian-family host
+  ansible.builtin.apt:
+    autoremove: true
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when:
+    - maint_cleanup_pkg_autoremove | default(false) | bool
+    - maint_effective_distro == 'debian'
+
+- name: Autoremove unused DNF packages on RedHat-family host
+  ansible.builtin.dnf:
+    autoremove: true
+  when:
+    - maint_cleanup_pkg_autoremove | default(false) | bool
+    - maint_effective_distro == 'redhat'
+
+# ---------------------------------------------------------------------------
+# 2. Package cache cleanup
+# ---------------------------------------------------------------------------
+- name: Clean obsolete APT package cache on Debian-family host
+  ansible.builtin.apt:
+    autoclean: true
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when:
+    - maint_cleanup_pkg_cache | default(false) | bool
+    - maint_effective_distro == 'debian'
+
+- name: Clean DNF package cache on RedHat-family host
+  ansible.builtin.command:
+    argv:
+      - dnf
+      - clean
+      - all
+  changed_when: true
+  when:
+    - maint_cleanup_pkg_cache | default(false) | bool
+    - maint_effective_distro == 'redhat'
+    - not ansible_check_mode
+
+- name: Clean Zypper package cache on SUSE host
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - --non-interactive
+      - clean
+      - --all
+  changed_when: true
+  when:
+    - maint_cleanup_pkg_cache | default(false) | bool
+    - maint_effective_distro == 'suse'
+    - not ansible_check_mode
+
+- name: Clean Pacman package cache on Arch Linux host
+  ansible.builtin.command:
+    argv:
+      - pacman
+      - -Sc
+      - --noconfirm
+  changed_when: true
+  when:
+    - maint_cleanup_pkg_cache | default(false) | bool
+    - maint_effective_distro == 'arch'
+    - not ansible_check_mode
+
+- name: Clean APK package cache on Alpine Linux host
+  ansible.builtin.command:
+    argv:
+      - apk
+      - cache
+      - clean
+  changed_when: true
+  when:
+    - maint_cleanup_pkg_cache | default(false) | bool
+    - maint_effective_distro == 'alpine'
+    - not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# 3. Systemd journal vacuuming
+# ---------------------------------------------------------------------------
+- name: Vacuum systemd journal by maximum size
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - "--vacuum-size={{ maint_journal_max_size }}"
+  register: _maint_journal_size_res
+  changed_when: >-
+    'Freed 0B' not in ((_maint_journal_size_res.stdout | default('')) ~ (_maint_journal_size_res.stderr | default('')))
+  when:
+    - maint_journal_vacuum_enabled | default(false) | bool
+    - maint_effective_distro not in ['alpine', 'macos']
+    - (maint_journal_max_size | default('') | length) > 0
+    - not ansible_check_mode
+
+- name: Vacuum systemd journal by maximum age
+  ansible.builtin.command:
+    argv:
+      - journalctl
+      - "--vacuum-time={{ maint_journal_max_age }}"
+  register: _maint_journal_age_res
+  changed_when: >-
+    'Freed 0B' not in ((_maint_journal_age_res.stdout | default('')) ~ (_maint_journal_age_res.stderr | default('')))
+  when:
+    - maint_journal_vacuum_enabled | default(false) | bool
+    - maint_effective_distro not in ['alpine', 'macos']
+    - (maint_journal_max_age | default('') | length) > 0
+    - not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# 4. Old kernel pruning (skipped on LXC, immutable OS, and macOS)
+# ---------------------------------------------------------------------------
+- name: Prune old kernels on RedHat-family host retaining maint_keep_kernels
+  ansible.builtin.command:
+    argv:
+      - dnf
+      - remove
+      - --oldinstallonly
+      - "--setopt=installonly_limit={{ maint_keep_kernels | int }}"
+      - -y
+  register: _maint_rh_kernel_prune_res
+  changed_when: "'Nothing to do.' not in (_maint_rh_kernel_prune_res.stdout | default(''))"
+  failed_when: >-
+    (_maint_rh_kernel_prune_res.rc | default(1)) != 0
+    and ('No old installonly packages available' not in (_maint_rh_kernel_prune_res.stderr | default('') ~ _maint_rh_kernel_prune_res.stdout | default('')))
+  when:
+    - maint_cleanup_old_kernels | default(false) | bool
+    - not (maint_effective_is_lxc | default(false) | bool)
+    - not (maint_is_immutable | default(false) | bool)
+    - maint_effective_distro == 'redhat'
+    - not ansible_check_mode
+
+- name: Prune old kernels via APT autoremove purge on Debian-family host
+  ansible.builtin.apt:
+    autoremove: true
+    purge: true
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  when:
+    - maint_cleanup_old_kernels | default(false) | bool
+    - not (maint_effective_is_lxc | default(false) | bool)
+    - not (maint_is_immutable | default(false) | bool)
+    - maint_effective_distro == 'debian'
+
+- name: Purge old kernels on SUSE host
+  ansible.builtin.command:
+    argv:
+      - zypper
+      - --non-interactive
+      - purge-kernels
+  register: _maint_suse_kernel_prune_res
+  changed_when: "'Nothing to do.' not in (_maint_suse_kernel_prune_res.stdout | default(''))"
+  when:
+    - maint_cleanup_old_kernels | default(false) | bool
+    - not (maint_effective_is_lxc | default(false) | bool)
+    - not (maint_is_immutable | default(false) | bool)
+    - maint_effective_distro == 'suse'
+    - not ansible_check_mode

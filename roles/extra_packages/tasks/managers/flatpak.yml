@@ -1,0 +1,115 @@
+---
+# Flatpak package maintenance (opt-in)
+
+- name: Check whether flatpak binary is available
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - sh
+      - flatpak
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  register: extra_packages_flatpak_bin
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Warn when flatpak is missing and action is warn
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: flatpak binary not found on host; skipping Flatpak maintenance.
+  when:
+    - extra_packages_flatpak_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'warn'
+
+- name: Fail when flatpak is missing and action is fail
+  ansible.builtin.fail:
+    msg: >-
+      flatpak binary not found on host and
+      maint_extra_pkg_missing_manager_action is 'fail'.
+  when:
+    - extra_packages_flatpak_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'fail'
+
+- name: Run Flatpak maintenance when flatpak is available
+  when: extra_packages_flatpak_bin.rc == 0
+  become: true
+  block:
+    - name: Inspect pending Flatpak updates
+      ansible.builtin.command:
+        argv:
+          - flatpak
+          - remote-ls
+          - --updates
+          - --columns=application,version
+      register: extra_packages_flatpak_updates_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Compute Flatpak target list and exemptions
+      ansible.builtin.set_fact:
+        extra_packages_flatpak_configured: >-
+          {%- set pkgs = [] -%}
+          {%- for item in maint_flatpak_packages -%}
+            {%- set _ = pkgs.append(item.name if (item is mapping) else item) -%}
+          {%- endfor -%}
+          {{ pkgs }}
+        extra_packages_flatpak_exempt: "{{ maint_extra_exempt_packages.flatpak | default([]) }}"
+        extra_packages_flatpak_pending: >-
+          {%- set apps = [] -%}
+          {%- for line in extra_packages_flatpak_updates_res.stdout_lines | default([]) -%}
+            {%- if line | trim | length > 0 -%}
+              {%- set _ = apps.append(line.split()[0]) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ apps }}
+
+    - name: Compute non-exempt pending Flatpak applications
+      ansible.builtin.set_fact:
+        extra_packages_flatpak_filtered_pending: >-
+          {{ extra_packages_flatpak_pending | difference(extra_packages_flatpak_exempt) }}
+
+    - name: Report Flatpak update status in check mode
+      ansible.builtin.debug:
+        msg: >-
+          [check mode] Flatpak pending updates: {{ extra_packages_flatpak_pending }};
+          configured packages: {{ extra_packages_flatpak_configured }};
+          exempt: {{ extra_packages_flatpak_exempt }}.
+      when: ansible_check_mode
+
+    - name: Update explicitly configured Flatpak packages
+      ansible.builtin.command:
+        argv: "{{ ['flatpak', 'update', '-y'] + extra_packages_flatpak_configured }}"
+      register: extra_packages_flatpak_explicit_res
+      changed_when: "'Nothing to do.' not in (extra_packages_flatpak_explicit_res.stdout | default(''))"
+      when:
+        - not ansible_check_mode
+        - extra_packages_flatpak_configured | length > 0
+
+    - name: Update all Flatpak packages when no exemptions apply
+      ansible.builtin.command:
+        argv:
+          - flatpak
+          - update
+          - -y
+      register: extra_packages_flatpak_all_res
+      changed_when: "'Nothing to do.' not in (extra_packages_flatpak_all_res.stdout | default(''))"
+      when:
+        - not ansible_check_mode
+        - extra_packages_flatpak_configured | length == 0
+        - extra_packages_flatpak_exempt | length == 0
+
+    - name: Update non-exempt pending Flatpak packages when exemptions apply
+      ansible.builtin.command:
+        argv: "{{ ['flatpak', 'update', '-y'] + extra_packages_flatpak_filtered_pending }}"
+      register: extra_packages_flatpak_filtered_res
+      changed_when: "'Nothing to do.' not in (extra_packages_flatpak_filtered_res.stdout | default(''))"
+      when:
+        - not ansible_check_mode
+        - extra_packages_flatpak_configured | length == 0
+        - extra_packages_flatpak_exempt | length > 0
+        - extra_packages_flatpak_filtered_pending | length > 0

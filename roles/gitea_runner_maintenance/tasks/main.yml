@@ -1,0 +1,191 @@
+---
+- name: Refuse Gitea runner image update unless both runner and maintenance toggles are enabled
+  ansible.builtin.assert:
+    that:
+      - maint_gitea_runner_enabled | bool
+      - maint_gitea_runner_maintenance | bool
+    fail_msg: >-
+      maint_gitea_runner_update_image=true requires both
+      maint_gitea_runner_enabled=true and maint_gitea_runner_maintenance=true.
+  when: maint_gitea_runner_update_image | bool
+
+- name: Run Gitea Actions runner maintenance when explicitly opted in
+  when:
+    - maint_gitea_runner_enabled | bool
+    - maint_gitea_runner_maintenance | bool
+  block:
+    - name: Inspect Gitea runner systemd service state
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - "{{ maint_gitea_runner_service }}"
+      register: gitea_runner_maintenance_service_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Inspect Gitea runner container image and status only
+      ansible.builtin.command:
+        argv:
+          - docker
+          - inspect
+          - --format
+          - "{% raw %}{{.Config.Image}} {{.State.Status}}{% endraw %}"
+          - "{{ maint_gitea_runner_container }}"
+      register: gitea_runner_maintenance_container_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Record Gitea runner status facts
+      ansible.builtin.set_fact:
+        maint_gitea_runner_service_state: "{{ (gitea_runner_maintenance_service_res.stdout | default('') | trim) | default('unknown', true) }}"
+        maint_gitea_runner_container_image: >-
+          {{
+            (gitea_runner_maintenance_container_res.stdout | trim).split()[0]
+            if (gitea_runner_maintenance_container_res.rc == 0 and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 1))
+            else 'unknown'
+          }}
+        maint_gitea_runner_container_state: >-
+          {{
+            (gitea_runner_maintenance_container_res.stdout | trim).split()[1]
+            if (gitea_runner_maintenance_container_res.rc == 0 and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 2))
+            else 'missing'
+          }}
+
+    - name: Report Gitea runner status
+      ansible.builtin.debug:
+        msg: >-
+          Gitea runner on {{ inventory_hostname }}:
+          service '{{ maint_gitea_runner_service }}'={{ maint_gitea_runner_service_state }},
+          container '{{ maint_gitea_runner_container }}'={{ maint_gitea_runner_container_state }},
+          image='{{ maint_gitea_runner_container_image }}'.
+
+    - name: Perform controlled digest-pinned Gitea runner image update
+      when: maint_gitea_runner_update_image | bool
+      block:
+        - name: Assert Gitea runner image reference is strictly digest-pinned
+          ansible.builtin.assert:
+            that:
+              - maint_gitea_runner_image is string
+              - maint_gitea_runner_image | trim | length > 0
+              - maint_gitea_runner_image is match('^[^@\s]+@sha256:[0-9a-fA-F]{64}$')
+            fail_msg: >-
+              maint_gitea_runner_image must be a digest-pinned image matching
+              '^[^@\s]+@sha256:[0-9a-fA-F]{64}$'. Mutable tags such as :latest are rejected.
+
+        - name: Normalize Gitea runner drain and resume hook commands
+          ansible.builtin.set_fact:
+            gitea_runner_maintenance_drain_argv: >-
+              {{
+                maint_gitea_runner_drain_command
+                if (maint_gitea_runner_drain_command is sequence and maint_gitea_runner_drain_command is not string)
+                else (
+                  (maint_gitea_runner_drain_command | trim | split)
+                  if (maint_gitea_runner_drain_command is string and (maint_gitea_runner_drain_command | trim | length > 0))
+                  else []
+                )
+              }}
+            gitea_runner_maintenance_resume_argv: >-
+              {{
+                maint_gitea_runner_resume_command
+                if (maint_gitea_runner_resume_command is sequence and maint_gitea_runner_resume_command is not string)
+                else (
+                  (maint_gitea_runner_resume_command | trim | split)
+                  if (maint_gitea_runner_resume_command is string and (maint_gitea_runner_resume_command | trim | length > 0))
+                  else []
+                )
+              }}
+          no_log: true
+
+        - name: Require a drain command or explicit maint_gitea_runner_allow_undrained acknowledgement
+          ansible.builtin.assert:
+            that:
+              - (gitea_runner_maintenance_drain_argv | length > 0) or (maint_gitea_runner_allow_undrained | bool)
+            fail_msg: >-
+              Refusing to restart Gitea runner without a drain command.
+              Configure maint_gitea_runner_drain_command or explicitly set
+              maint_gitea_runner_allow_undrained=true.
+
+        - name: Report Gitea runner image update skipped in check mode
+          ansible.builtin.debug:
+            msg: >-
+              [check mode] Skipping Gitea runner drain, docker pull of
+              '{{ maint_gitea_runner_image }}', restart of service
+              '{{ maint_gitea_runner_service }}', verification, and resume.
+          when: ansible_check_mode
+
+        - name: Execute Gitea runner drain, image pull, restart, verification, and resume
+          when: not ansible_check_mode
+          block:
+            - name: Run Gitea runner pre-restart drain command
+              ansible.builtin.command:
+                argv: "{{ gitea_runner_maintenance_drain_argv }}"
+              register: gitea_runner_maintenance_drain_res
+              changed_when: true
+              no_log: true
+              when: gitea_runner_maintenance_drain_argv | length > 0
+
+            - name: Pull digest-pinned Gitea runner image
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - pull
+                  - "{{ maint_gitea_runner_image }}"
+              register: gitea_runner_maintenance_pull_res
+              changed_when: "'Image is up to date' not in (gitea_runner_maintenance_pull_res.stdout | default(''))"
+
+            - name: Restart managed Gitea runner systemd service
+              ansible.builtin.systemd_service:
+                name: "{{ maint_gitea_runner_service }}"
+                state: restarted
+              become: true
+
+            - name: Verify Gitea runner systemd service is active after restart
+              ansible.builtin.command:
+                argv:
+                  - systemctl
+                  - is-active
+                  - "{{ maint_gitea_runner_service }}"
+              register: gitea_runner_maintenance_post_service_res
+              changed_when: false
+              retries: 6
+              delay: 5
+              until: >-
+                gitea_runner_maintenance_post_service_res.rc == 0
+                and (gitea_runner_maintenance_post_service_res.stdout | trim == 'active')
+
+            - name: Verify Gitea runner container is running after restart
+              ansible.builtin.command:
+                argv:
+                  - docker
+                  - inspect
+                  - --format
+                  - "{% raw %}{{.State.Status}}{% endraw %}"
+                  - "{{ maint_gitea_runner_container }}"
+              register: gitea_runner_maintenance_post_container_res
+              changed_when: false
+              retries: 6
+              delay: 5
+              until: >-
+                gitea_runner_maintenance_post_container_res.rc == 0
+                and (gitea_runner_maintenance_post_container_res.stdout | trim == 'running')
+
+            - name: Assert Gitea runner service and container are healthy before resuming
+              ansible.builtin.assert:
+                that:
+                  - gitea_runner_maintenance_post_service_res.stdout | trim == 'active'
+                  - gitea_runner_maintenance_post_container_res.stdout | trim == 'running'
+                fail_msg: >-
+                  Gitea runner post-restart verification failed:
+                  service='{{ gitea_runner_maintenance_post_service_res.stdout | default('unknown') | trim }}',
+                  container='{{ gitea_runner_maintenance_post_container_res.stdout | default('unknown') | trim }}'.
+
+            - name: Run Gitea runner post-verification resume command
+              ansible.builtin.command:
+                argv: "{{ gitea_runner_maintenance_resume_argv }}"
+              register: gitea_runner_maintenance_resume_res
+              changed_when: true
+              no_log: true
+              when: gitea_runner_maintenance_resume_argv | length > 0

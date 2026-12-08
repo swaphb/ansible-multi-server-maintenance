@@ -1,0 +1,428 @@
+---
+- name: Validate maint_dependency_order setting
+  ansible.builtin.assert:
+    that:
+      - maint_dependency_order in ['dependencies_first', 'dependents_first', 'ignore']
+    fail_msg: >-
+      Invalid maint_dependency_order '{{ maint_dependency_order }}'.
+      Allowed values: dependencies_first, dependents_first, ignore.
+  changed_when: false
+
+- name: Ensure control-node detection has run before dependency graph resolution
+  ansible.builtin.include_tasks: control_node.yml
+  when: not (maint_control_node_detection_ran | default(false) | bool)
+
+- name: Discover Proxmox QEMU VMs on Proxmox hypervisors when opted in
+  ansible.builtin.command:
+    argv:
+      - qm
+      - list
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_pve_qm_list
+  when:
+    - maint_discover_hypervisor_guests | default(false) | bool
+    - (maint_hypervisor_type | default('')) == 'proxmox'
+
+- name: Discover Proxmox LXC containers on Proxmox hypervisors when opted in
+  ansible.builtin.command:
+    argv:
+      - pct
+      - list
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_pve_pct_list
+  when:
+    - maint_discover_hypervisor_guests | default(false) | bool
+    - (maint_hypervisor_type | default('')) == 'proxmox'
+
+- name: Match live Proxmox guests to inventory hosts
+  ansible.builtin.set_fact:
+    _maint_proxmox_discovered_guests_json: >-
+      {%- set matched = [] -%}
+      {%- set all_hosts = groups['all'] | default([]) -%}
+      {%- set qm_lines = (_maint_pve_qm_list.stdout_lines | default([]))[1:] -%}
+      {%- set pct_lines = (_maint_pve_pct_list.stdout_lines | default([]))[1:] -%}
+      {%- for line in qm_lines -%}
+        {%- set cols = line.split() -%}
+        {%- if cols | length >= 2 -%}
+          {%- set g_vmid = cols[0] | string -%}
+          {%- set g_name = cols[1] | string -%}
+          {%- for h in all_hosts -%}
+            {%- if h != inventory_hostname and (h == g_name or (hostvars[h].get('maint_vmid', '') | string) == g_vmid) -%}
+              {%- if h not in matched -%}
+                {%- set _ = matched.append(h) -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- for line in pct_lines -%}
+        {%- set cols = line.split() -%}
+        {%- if cols | length >= 3 -%}
+          {%- set g_vmid = cols[0] | string -%}
+          {%- set g_name = cols[-1] | string -%}
+          {%- for h in all_hosts -%}
+            {%- if h != inventory_hostname and (h == g_name or (hostvars[h].get('maint_vmid', '') | string) == g_vmid) -%}
+              {%- if h not in matched -%}
+                {%- set _ = matched.append(h) -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ matched | sort | to_json }}
+  when:
+    - maint_discover_hypervisor_guests | default(false) | bool
+    - (maint_hypervisor_type | default('')) == 'proxmox'
+
+- name: Parse live Proxmox discovered guest list
+  ansible.builtin.set_fact:
+    _maint_proxmox_discovered_guests: "{{ _maint_proxmox_discovered_guests_json | from_json }}"
+  when: _maint_proxmox_discovered_guests_json is defined
+
+- name: Run external dependency discovery command when configured
+  ansible.builtin.command:
+    argv: >-
+      {{
+        maint_dependency_discovery_command
+        if (maint_dependency_discovery_command is sequence and maint_dependency_discovery_command is not string)
+        else (maint_dependency_discovery_command | split)
+      }}
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+  changed_when: false
+  no_log: true
+  register: _maint_dep_discovery_cmd_res
+  when: (maint_dependency_discovery_command | default('') | length) > 0
+
+- name: Parse external dependency discovery command JSON output
+  ansible.builtin.set_fact:
+    _maint_cmd_discovered_deps: >-
+      {{
+        (_maint_dep_discovery_cmd_res.stdout | from_json)
+        if (_maint_dep_discovery_cmd_res is defined
+            and not (_maint_dep_discovery_cmd_res.skipped | default(false))
+            and (_maint_dep_discovery_cmd_res.stdout | default('') | trim | length) > 0)
+        else {}
+      }}
+  run_once: true
+
+- name: Validate external dependency discovery output is a JSON object
+  ansible.builtin.assert:
+    that:
+      - _maint_cmd_discovered_deps is mapping
+    fail_msg: >-
+      maint_dependency_discovery_command must output a JSON object mapping
+      inventory hostnames to lists of upstream dependency hostnames.
+  run_once: true
+  changed_when: false
+
+- name: Compute merged dependency graph, cycle detection, and wave schedule
+  ansible.builtin.set_fact:
+    _maint_dep_graph_json: >-
+      {%- set all_hosts = groups['all'] | default([]) | sort -%}
+      {%- set cmd_deps = _maint_cmd_discovered_deps | default({}) -%}
+      {%- set ha_groups_cfg = maint_ha_groups | default([]) -%}
+      {%- set is_reboot_mode = (maint_reboot | default(false) | bool) or ((maint_dependency_mode | default('maintain')) == 'reboot') -%}
+      {%- set ns = namespace(
+        deps={},
+        hypervisor={},
+        direct_dependents={},
+        dependents={},
+        unknown_hosts=[],
+        unknown_groups=[],
+        topo_tier={},
+        cycle_hosts=[],
+        control_hosts=[],
+        control_ancestors=[],
+        wave={},
+        wave_tier={},
+        wave_group={}
+      ) -%}
+      {# Build live Proxmox guest -> hypervisor map #}
+      {%- set pve_guest_hv = {} -%}
+      {%- for hv in all_hosts -%}
+        {%- for guest in hostvars[hv].get('_maint_proxmox_discovered_guests', []) -%}
+          {%- set _ = pve_guest_hv.update({guest: hv}) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {# 1. Additive union of dependencies per host across groups['all'] #}
+      {%- for h in all_hosts -%}
+        {%- set hv_vars = hostvars[h] | default({}) -%}
+        {%- set h_deps = [] -%}
+        {# Explicit host dependencies #}
+        {%- for d in hv_vars.get('maint_depends_on', []) -%}
+          {%- if d not in h_deps -%}
+            {%- set _ = h_deps.append(d) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {# Group-reference dependencies #}
+        {%- for g in hv_vars.get('maint_depends_on_groups', []) -%}
+          {%- if g not in groups -%}
+            {%- set _ = ns.unknown_groups.append(h ~ ' -> group:' ~ g) -%}
+          {%- else -%}
+            {%- for member in groups[g] -%}
+              {%- if member != h and member not in h_deps -%}
+                {%- set _ = h_deps.append(member) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {# Static hypervisor containment #}
+        {%- set static_hv = hv_vars.get('maint_hypervisor', '') | default('', true) -%}
+        {%- set live_hv = pve_guest_hv.get(h, '') -%}
+        {%- set resolved_hv = live_hv if (live_hv | length > 0) else static_hv -%}
+        {%- set _ = ns.hypervisor.update({h: resolved_hv}) -%}
+        {%- if static_hv | length > 0 and static_hv not in h_deps -%}
+          {%- set _ = h_deps.append(static_hv) -%}
+        {%- endif -%}
+        {%- if live_hv | length > 0 and live_hv not in h_deps -%}
+          {%- set _ = h_deps.append(live_hv) -%}
+        {%- endif -%}
+        {# Additive maint_group_dependencies across all groups h belongs to #}
+        {%- set grp_dep_map = hv_vars.get('maint_group_dependencies', maint_group_dependencies | default({})) -%}
+        {%- if grp_dep_map is mapping -%}
+          {%- for grp in hv_vars.get('group_names', []) -%}
+            {%- for gd in grp_dep_map.get(grp, []) -%}
+              {%- if gd != h and gd not in h_deps -%}
+                {%- set _ = h_deps.append(gd) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {# Generic external discovery command deps #}
+        {%- for cd in cmd_deps.get(h, []) -%}
+          {%- if cd != h and cd not in h_deps -%}
+            {%- set _ = h_deps.append(cd) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {# Validate all referenced dependencies exist in groups['all'] #}
+        {%- for d in h_deps -%}
+          {%- if d not in all_hosts -%}
+            {%- set _ = ns.unknown_hosts.append(h ~ ' -> ' ~ d) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- for d_any in hv_vars.get('maint_depends_on_any', []) -%}
+          {%- if d_any not in all_hosts -%}
+            {%- set _ = ns.unknown_hosts.append(h ~ ' -> (any) ' ~ d_any) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set _ = ns.deps.update({h: h_deps | sort}) -%}
+        {%- set _ = ns.direct_dependents.update({h: []}) -%}
+      {%- endfor -%}
+      {# 2. Topological tier calculation and cycle detection #}
+      {%- if (ns.unknown_hosts | length) == 0 and (ns.unknown_groups | length) == 0 -%}
+        {%- for _ in all_hosts -%}
+          {%- for h in all_hosts -%}
+            {%- if h not in ns.topo_tier -%}
+              {%- set h_deps = ns.deps[h] -%}
+              {%- if (h_deps | length) == 0 -%}
+                {%- set _ = ns.topo_tier.update({h: 0}) -%}
+              {%- else -%}
+                {%- set ready = namespace(ok=true, max_t=0) -%}
+                {%- for d in h_deps -%}
+                  {%- if d not in ns.topo_tier -%}
+                    {%- set ready.ok = false -%}
+                  {%- elif ns.topo_tier[d] > ready.max_t -%}
+                    {%- set ready.max_t = ns.topo_tier[d] -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- if ready.ok -%}
+                  {%- set _ = ns.topo_tier.update({h: ready.max_t + 1}) -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+        {%- for h in all_hosts -%}
+          {%- if h not in ns.topo_tier -%}
+            {%- set _ = ns.cycle_hosts.append(h) -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {# 3. Reverse dependents, control-node ancestors, and wave assignment #}
+      {%- if (ns.unknown_hosts | length) == 0 and (ns.unknown_groups | length) == 0 and (ns.cycle_hosts | length) == 0 -%}
+        {# Direct reverse map #}
+        {%- for h in all_hosts -%}
+          {%- for d in ns.deps[h] -%}
+            {%- if h not in ns.direct_dependents[d] -%}
+              {%- set _ = ns.direct_dependents[d].append(h) -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+        {# Transitive reverse dependents for blast-radius awareness #}
+        {%- for h in all_hosts -%}
+          {%- set t_ns = namespace(visited=ns.direct_dependents[h] | list) -%}
+          {%- for _ in all_hosts -%}
+            {%- for cur in (t_ns.visited | list) -%}
+              {%- for nxt in ns.direct_dependents[cur] -%}
+                {%- if nxt not in t_ns.visited and nxt != h -%}
+                  {%- set _ = t_ns.visited.append(nxt) -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {%- set _ = ns.dependents.update({h: t_ns.visited | sort}) -%}
+        {%- endfor -%}
+        {# Identify control nodes and their hosting hypervisor ancestors #}
+        {%- for h in all_hosts -%}
+          {%- if hostvars[h].get('maint_detected_control_node', false) | bool -%}
+            {%- set _ = ns.control_hosts.append(h) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set anc_ns = namespace(frontier=ns.control_hosts | list, ancestors=[]) -%}
+        {%- for _ in all_hosts -%}
+          {%- set next_frontier = [] -%}
+          {%- for cur in anc_ns.frontier -%}
+            {%- set cur_hv = ns.hypervisor.get(cur, '') -%}
+            {%- if cur_hv | length > 0 and cur_hv not in anc_ns.ancestors and cur_hv not in ns.control_hosts -%}
+              {%- set _ = anc_ns.ancestors.append(cur_hv) -%}
+              {%- set _ = next_frontier.append(cur_hv) -%}
+            {%- endif -%}
+            {%- for d in ns.deps[cur] -%}
+              {%- if (hostvars[d].get('maint_hypervisor_type', '') | length) > 0 and d not in anc_ns.ancestors and d not in ns.control_hosts -%}
+                {%- set _ = anc_ns.ancestors.append(d) -%}
+                {%- set _ = next_frontier.append(d) -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endfor -%}
+          {%- set anc_ns.frontier = next_frontier -%}
+        {%- endfor -%}
+        {%- set ns.control_ancestors = anc_ns.ancestors | sort -%}
+        {# Initial wave slot from maint_dependency_order #}
+        {%- set max_ns = namespace(val=0) -%}
+        {%- for h in all_hosts -%}
+          {%- if ns.topo_tier[h] > max_ns.val -%}
+            {%- set max_ns.val = ns.topo_tier[h] -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- for h in all_hosts -%}
+          {%- if maint_dependency_order == 'dependencies_first' -%}
+            {%- set _ = ns.wave.update({h: ns.topo_tier[h]}) -%}
+          {%- elif maint_dependency_order == 'dependents_first' -%}
+            {%- set _ = ns.wave.update({h: max_ns.val - ns.topo_tier[h]}) -%}
+          {%- else -%}
+            {%- set _ = ns.wave.update({h: 0}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {# Enforce HA group anti-affinity distinct waves in reboot mode #}
+        {%- if is_reboot_mode and (ha_groups_cfg | length) > 0 -%}
+          {%- for _pass in [1, 2, 3] -%}
+            {%- for ha_grp in ha_groups_cfg -%}
+              {%- set members = [] -%}
+              {%- for m in (groups.get(ha_grp, []) | sort) -%}
+                {%- if m in all_hosts and m not in ns.control_hosts and m not in ns.control_ancestors -%}
+                  {%- set _ = members.append(m) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- set used_slots = [] -%}
+              {%- for m in members -%}
+                {%- set slot_ns = namespace(slot=ns.wave[m]) -%}
+                {%- for _bump in all_hosts -%}
+                  {%- if slot_ns.slot in used_slots -%}
+                    {%- set slot_ns.slot = slot_ns.slot + 1 -%}
+                  {%- endif -%}
+                {%- endfor -%}
+                {%- set _ = ns.wave.update({m: slot_ns.slot}) -%}
+                {%- set _ = used_slots.append(slot_ns.slot) -%}
+              {%- endfor -%}
+            {%- endfor -%}
+            {%- if maint_dependency_order != 'ignore' -%}
+              {%- for _relax in all_hosts -%}
+                {%- for h in all_hosts -%}
+                  {%- for d in ns.deps[h] -%}
+                    {%- if maint_dependency_order == 'dependencies_first' and ns.wave[h] <= ns.wave[d] -%}
+                      {%- set _ = ns.wave.update({h: ns.wave[d] + 1}) -%}
+                    {%- elif maint_dependency_order == 'dependents_first' and ns.wave[d] <= ns.wave[h] -%}
+                      {%- set _ = ns.wave.update({d: ns.wave[h] + 1}) -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                {%- endfor -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {# Assign final wave tier (0..7) and wave group (maint_wave_0..7 or maint_wave_control) #}
+        {%- for h in all_hosts -%}
+          {%- if h in ns.control_hosts or h in ns.control_ancestors -%}
+            {%- set _ = ns.wave_tier.update({h: 'control'}) -%}
+            {%- set _ = ns.wave_group.update({h: 'maint_wave_control'}) -%}
+          {%- else -%}
+            {%- set clamped = ns.wave[h] if ns.wave[h] <= 7 else 7 -%}
+            {%- set _ = ns.wave_tier.update({h: clamped}) -%}
+            {%- set _ = ns.wave_group.update({h: 'maint_wave_' ~ (clamped | string)}) -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ {
+        'unknown_hosts': ns.unknown_hosts,
+        'unknown_groups': ns.unknown_groups,
+        'cycle_hosts': ns.cycle_hosts,
+        'deps': ns.deps,
+        'dependents': ns.dependents,
+        'hypervisor': ns.hypervisor,
+        'control_ancestors': ns.control_ancestors,
+        'wave_tier': ns.wave_tier,
+        'wave_group': ns.wave_group
+      } | to_json }}
+  run_once: true
+
+- name: Parse computed dependency graph structure
+  ansible.builtin.set_fact:
+    _maint_dep_graph: "{{ _maint_dep_graph_json | from_json }}"
+  run_once: true
+
+- name: Fail fast if any dependency references an unknown host or group
+  ansible.builtin.assert:
+    that:
+      - (_maint_dep_graph.unknown_hosts | length) == 0
+      - (_maint_dep_graph.unknown_groups | length) == 0
+    fail_msg: >-
+      Invalid dependency references detected in inventory:
+      unknown hosts={{ _maint_dep_graph.unknown_hosts }},
+      unknown groups={{ _maint_dep_graph.unknown_groups }}.
+  run_once: true
+  changed_when: false
+
+- name: Fail fast if circular dependencies exist in dependency graph
+  ansible.builtin.assert:
+    that:
+      - (_maint_dep_graph.cycle_hosts | length) == 0
+    fail_msg: >-
+      Circular dependency detected involving hosts:
+      {{ _maint_dep_graph.cycle_hosts | join(', ') }}.
+      Resolve the cycle in maint_depends_on, maint_depends_on_groups,
+      maint_hypervisor, or maint_group_dependencies.
+  run_once: true
+  changed_when: false
+
+- name: Publish resolved dependency facts onto each host
+  ansible.builtin.set_fact:
+    maint_resolved_depends_on: "{{ _maint_dep_graph.deps.get(inventory_hostname, []) }}"
+    maint_resolved_dependents: "{{ _maint_dep_graph.dependents.get(inventory_hostname, []) }}"
+    maint_resolved_hypervisor: "{{ _maint_dep_graph.hypervisor.get(inventory_hostname, '') }}"
+    maint_is_control_node_ancestor: "{{ inventory_hostname in _maint_dep_graph.control_ancestors }}"
+    maint_wave_tier: "{{ _maint_dep_graph.wave_tier.get(inventory_hostname, 0) }}"
+    maint_wave_group: "{{ _maint_dep_graph.wave_group.get(inventory_hostname, 'maint_wave_0') }}"
+    maint_dependency_graph_built: true
+
+- name: Register host in dynamic maintenance wave group
+  ansible.builtin.group_by:
+    key: "{{ maint_wave_group }}"
+  changed_when: false
+
+- name: Report planned wave assignment summary
+  ansible.builtin.debug:
+    msg: >-
+      Wave plan for {{ inventory_hostname }}:
+      wave={{ maint_wave_group }}
+      control_node={{ maint_detected_control_node | default(false) }}
+      control_ancestor={{ maint_is_control_node_ancestor }}
+      depends_on={{ maint_resolved_depends_on }}
+      dependents={{ maint_resolved_dependents }}
+      hypervisor={{ maint_resolved_hypervisor | default('none', true) }}

@@ -1,0 +1,53 @@
+---
+# macOS OS updates are read-only by default; primary patching is via homebrew_maintenance.
+- name: List available macOS software updates (read-only)
+  ansible.builtin.command:
+    argv:
+      - softwareupdate
+      - --list
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_macos_list_res
+
+- name: Download macOS software updates when explicitly opted in (no reboot)
+  ansible.builtin.command:
+    argv:
+      - softwareupdate
+      - --download
+      - --all
+  register: _maint_macos_download_res
+  changed_when: "'Downloading' in (_maint_macos_download_res.stdout | default(''))"
+  when:
+    - maint_macos_stage_updates | default(false) | bool
+    - maint_patch_mode == 'all'
+    - not ansible_check_mode
+
+- name: Refresh macOS reboot recommendation fact
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {{
+        'Restart: Recommended' in (
+          (_maint_macos_list_res.stdout | default(''))
+          ~ '\n'
+          ~ (_maint_macos_list_res.stderr | default(''))
+        )
+      }}
+    maint_reboot_reason: >-
+      {{
+        'macOS softwareupdate restart recommended'
+        if ('Restart: Recommended' in (
+          (_maint_macos_list_res.stdout | default(''))
+          ~ '\n'
+          ~ (_maint_macos_list_res.stderr | default(''))
+        ))
+        else 'none'
+      }}
+
+- name: Report macOS softwareupdate status
+  ansible.builtin.debug:
+    msg: >-
+      macOS [{{ inventory_hostname }}]: softwareupdate read-only check complete
+      (stage_updates={{ maint_macos_stage_updates | default(false) | bool }},
+      restart_recommended={{ maint_reboot_required }}).
+      Use homebrew_maintenance for macOS package upgrades.

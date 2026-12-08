@@ -1,0 +1,168 @@
+---
+- name: Refresh APT package cache on Debian-family host
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 300
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: Inspect currently held APT packages
+  ansible.builtin.command:
+    argv:
+      - apt-mark
+      - showhold
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_deb_holds_res
+
+- name: Inspect upgradable APT packages after cache refresh
+  ansible.builtin.command:
+    argv:
+      - apt
+      - list
+      - --upgradable
+  environment:
+    LC_ALL: C
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_deb_upgradable_res
+
+- name: Classify upgradable Debian packages by exemption and security origin
+  ansible.builtin.set_fact:
+    _maint_deb_plan_json: >-
+      {%- set held = (_maint_deb_holds_res.stdout_lines | default([])) | map('trim') | reject('equalto', '') | list -%}
+      {%- set exempt_pats = maint_effective_os_exempt_packages | default([]) -%}
+      {%- set unheld_exempts = [] -%}
+      {%- set security_pkgs = [] -%}
+      {%- for line in (_maint_deb_upgradable_res.stdout_lines | default([])) -%}
+        {%- if '/' in line and '[upgradable from:' in line -%}
+          {%- set pkg_name = line.split('/')[0] | trim -%}
+          {%- set origin = line.split('/', 1)[1].split()[0] | lower -%}
+          {%- set ex_ns = namespace(matched=false) -%}
+          {%- for pat in exempt_pats -%}
+            {%- set rx = '^' ~ (pat | string | regex_escape | replace('\\*', '.*') | replace('\\?', '.')) ~ '$' -%}
+            {%- if pkg_name is regex(rx) -%}
+              {%- set ex_ns.matched = true -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if ex_ns.matched -%}
+            {%- if pkg_name not in held and pkg_name not in unheld_exempts -%}
+              {%- set _ = unheld_exempts.append(pkg_name) -%}
+            {%- endif -%}
+          {%- elif ('-security' in origin or 'debian-security' in origin) and (pkg_name not in held) -%}
+            {%- if pkg_name not in security_pkgs -%}
+              {%- set _ = security_pkgs.append(pkg_name) -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ {'unheld_exempts': unheld_exempts | sort, 'security_pkgs': security_pkgs | sort} | to_json }}
+
+- name: Publish Debian patching plan facts
+  ansible.builtin.set_fact:
+    _maint_deb_unheld_exempts: "{{ (_maint_deb_plan_json | from_json).unheld_exempts }}"
+    _maint_deb_security_pkgs: "{{ (_maint_deb_plan_json | from_json).security_pkgs }}"
+
+- name: Enforce dpkg hold on exempt upgradable packages when maint_apt_manage_holds is enabled
+  ansible.builtin.dpkg_selections:
+    name: "{{ item }}"
+    selection: hold
+  loop: "{{ _maint_deb_unheld_exempts }}"
+  when:
+    - maint_apt_manage_holds | default(true) | bool
+    - (_maint_deb_unheld_exempts | length) > 0
+
+- name: Refuse APT upgrade when exempt packages are upgradable and unheld
+  ansible.builtin.assert:
+    that:
+      - (_maint_deb_unheld_exempts | length) == 0
+    fail_msg: >-
+      Refusing Debian upgrade on {{ inventory_hostname }}: the following exempt
+      packages have pending upgrades and are not held (maint_apt_manage_holds=false):
+      {{ _maint_deb_unheld_exempts | join(', ') }}.
+      Hold them via 'apt-mark hold' or set maint_apt_manage_holds=true.
+  changed_when: false
+  when: not (maint_apt_manage_holds | default(true) | bool)
+
+- name: Apply security-origin APT updates on Debian-family host
+  ansible.builtin.apt:
+    name: "{{ _maint_deb_security_pkgs }}"
+    state: latest
+    only_upgrade: true
+    dpkg_options: "force-confdef,force-confold"
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: l
+  when:
+    - maint_patch_mode == 'security'
+    - (_maint_deb_security_pkgs | length) > 0
+
+- name: Report no pending Debian security-origin updates
+  ansible.builtin.debug:
+    msg: "No pending security-origin APT updates on {{ inventory_hostname }}."
+  when:
+    - maint_patch_mode == 'security'
+    - (_maint_deb_security_pkgs | length) == 0
+
+- name: Apply full APT upgrade on Debian-family host
+  ansible.builtin.apt:
+    upgrade: "{{ 'dist' if (maint_apt_dist_upgrade | default(false) | bool) else 'safe' }}"
+    dpkg_options: "force-confdef,force-confold"
+    lock_timeout: "{{ maint_apt_lock_timeout }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: l
+  when: maint_patch_mode == 'all'
+
+- name: Re-check /var/run/reboot-required after Debian patching
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  check_mode: false
+  register: _maint_deb_post_reboot_stat
+
+- name: Re-check needrestart batch status after Debian patching
+  ansible.builtin.command:
+    argv:
+      - needrestart
+      - -b
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_deb_post_needrestart
+
+- name: Refresh Debian reboot-required and stale-services facts
+  ansible.builtin.set_fact:
+    _maint_deb_post_json: >-
+      {%- set stale = [] -%}
+      {%- set nr_kernel = namespace(reboot=false) -%}
+      {%- if (_maint_deb_post_needrestart.rc | default(1)) == 0 -%}
+        {%- for line in (_maint_deb_post_needrestart.stdout_lines | default([])) -%}
+          {%- if line.startswith('NEEDRESTART-SVC:') -%}
+            {%- set svc = line.split(':', 1)[1] | trim -%}
+            {%- if svc | length > 0 and svc not in stale -%}
+              {%- set _ = stale.append(svc) -%}
+            {%- endif -%}
+          {%- elif line.startswith('NEEDRESTART-KSTA:') and not (maint_effective_is_lxc | default(false) | bool) -%}
+            {%- if (line.split(':', 1)[1] | trim) == '3' -%}
+              {%- set nr_kernel.reboot = true -%}
+            {%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {%- set rb_file = _maint_deb_post_reboot_stat.stat.exists | default(false) -%}
+      {%- set rb = rb_file or nr_kernel.reboot -%}
+      {{ {
+        'reboot_required': rb,
+        'reboot_reason': '/var/run/reboot-required' if rb_file else ('needrestart kernel mismatch' if nr_kernel.reboot else 'none'),
+        'stale_services': stale | sort
+      } | to_json }}
+
+- name: Publish refreshed Debian post-patch facts
+  ansible.builtin.set_fact:
+    maint_reboot_required: "{{ (_maint_deb_post_json | from_json).reboot_required | bool }}"
+    maint_reboot_reason: "{{ (_maint_deb_post_json | from_json).reboot_reason }}"
+    maint_stale_services: "{{ (_maint_deb_post_json | from_json).stale_services }}"

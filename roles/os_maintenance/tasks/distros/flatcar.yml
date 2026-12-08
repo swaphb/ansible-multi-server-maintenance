@@ -1,0 +1,119 @@
+---
+# Flatcar Container Linux is immutable: never run apt, dnf, or rpm.
+- name: Inspect Flatcar update_engine_client status before staging (raw mode)
+  ansible.builtin.raw: update_engine_client -status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_flatcar_pre_raw
+  when: maint_raw_mode | default(false) | bool
+
+- name: Inspect Flatcar update_engine_client status before staging
+  ansible.builtin.command:
+    argv:
+      - update_engine_client
+      - -status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_flatcar_pre_cmd
+  when: not (maint_raw_mode | default(false) | bool)
+
+- name: Report Flatcar update staging skipped in check mode
+  ansible.builtin.debug:
+    msg: >-
+      Check mode on Flatcar host {{ inventory_hostname }}: skipped
+      'update_engine_client -check_for_update'. Current status:
+      {{ (_maint_flatcar_pre_raw.stdout if (maint_raw_mode | default(false) | bool) else _maint_flatcar_pre_cmd.stdout) | default('') | trim }}
+  when: ansible_check_mode
+
+- name: Stage Flatcar OS update without rebooting (raw mode)
+  ansible.builtin.raw: update_engine_client -check_for_update
+  changed_when: true
+  when:
+    - maint_raw_mode | default(false) | bool
+    - not ansible_check_mode
+    - maint_stage_update | default(false) | bool or maint_apply_updates | default(false) | bool
+
+- name: Stage Flatcar OS update without rebooting
+  ansible.builtin.command:
+    argv:
+      - update_engine_client
+      - -check_for_update
+  changed_when: true
+  when:
+    - not (maint_raw_mode | default(false) | bool)
+    - not ansible_check_mode
+    - maint_stage_update | default(false) | bool or maint_apply_updates | default(false) | bool
+
+- name: Re-read Flatcar update_engine_client status (raw mode)
+  ansible.builtin.raw: update_engine_client -status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_flatcar_post_raw
+  when: maint_raw_mode | default(false) | bool
+
+- name: Re-read Flatcar update_engine_client status
+  ansible.builtin.command:
+    argv:
+      - update_engine_client
+      - -status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_flatcar_post_cmd
+  when: not (maint_raw_mode | default(false) | bool)
+
+- name: Inspect core Flatcar systemd services (update-engine, locksmithd, docker)
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ item }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_flatcar_svcs_res
+  loop:
+    - update-engine
+    - locksmithd
+    - docker
+  when: not (maint_raw_mode | default(false) | bool)
+
+- name: Refresh Flatcar staged-update and reboot-required facts
+  ansible.builtin.set_fact:
+    maint_flatcar_status_raw: >-
+      {{
+        (_maint_flatcar_post_raw.stdout if (maint_raw_mode | default(false) | bool) else _maint_flatcar_post_cmd.stdout)
+        | default('') | trim
+      }}
+    maint_reboot_required: >-
+      {{
+        'UPDATE_STATUS_UPDATED_NEED_REBOOT' in (
+          (_maint_flatcar_post_raw.stdout if (maint_raw_mode | default(false) | bool) else _maint_flatcar_post_cmd.stdout)
+          | default('')
+        )
+      }}
+    maint_reboot_reason: >-
+      {{
+        'UPDATE_STATUS_UPDATED_NEED_REBOOT'
+        if ('UPDATE_STATUS_UPDATED_NEED_REBOOT' in (
+          (_maint_flatcar_post_raw.stdout if (maint_raw_mode | default(false) | bool) else _maint_flatcar_post_cmd.stdout)
+          | default('')
+        ))
+        else 'none'
+      }}
+
+- name: Report Flatcar maintenance status
+  ansible.builtin.debug:
+    msg: >-
+      Flatcar [{{ inventory_hostname }}]: reboot_required={{ maint_reboot_required }},
+      services={{
+        dict(
+          (_maint_flatcar_svcs_res.results | default([]) | map(attribute='item') | list)
+          | zip(_maint_flatcar_svcs_res.results | default([]) | map(attribute='stdout', default='unknown') | map('trim') | list)
+        )
+        if (_maint_flatcar_svcs_res is defined and _maint_flatcar_svcs_res.results is defined)
+        else 'raw_mode'
+      }}

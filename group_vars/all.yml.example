@@ -1,0 +1,225 @@
+# Global defaults and feature toggles for all hosts.
+# Copy to group_vars/all.yml (gitignored) to customize for your environment.
+# All state-changing actions default to false so preflight and accidental runs stay safe.
+
+# ------------------------------------------------------------------------------
+# Distro identity & execution pacing
+# ------------------------------------------------------------------------------
+# Expected distro profile: auto | debian | redhat | suse | arch | alpine |
+# flatcar | fedora_coreos | microos | macos
+maint_distro_profile: auto
+
+# Execution pacing for playbooks/maintain.yml (serial).
+# Override at runtime with -e maint_batch_size=1 -e maint_max_fail_percentage=0
+maint_batch_size: "100%"
+# maint_max_fail_percentage: 0
+
+# Disk capacity safety guards (percentages for /, /var, and /boot)
+maint_disk_warn_pct: 80
+maint_disk_fail_pct: 90
+
+# ------------------------------------------------------------------------------
+# Host dependencies, hypervisors, HA anti-affinity, and wave ordering
+# ------------------------------------------------------------------------------
+# Host-level dependencies (merged additively with group & hypervisor deps)
+maint_depends_on: []
+maint_depends_on_groups: []
+maint_depends_on_any: []
+
+# Additive map of group_name: [upstream_hosts] to avoid group_vars clobbering
+maint_group_dependencies: {}
+
+# Groups whose members must never be rebooted concurrently (max 1 per wave)
+maint_ha_groups: []
+
+# Optional live guest discovery on hypervisors (e.g. read-only qm/pct list on Proxmox)
+maint_discover_hypervisor_guests: false
+# maint_dependency_discovery_command: "/usr/local/bin/discover-deps --json"
+
+# Wave execution order: dependencies_first | dependents_first | ignore
+maint_dependency_order: dependencies_first
+maint_dependency_abort_on_failure: true
+maint_check_dependencies: true
+maint_require_dependency_ack: true
+maint_allow_dependency_disruption: false
+maint_verify_dependents_after_reboot: false
+
+# ------------------------------------------------------------------------------
+# OS patching, exemptions, and risky update guardrails
+# ------------------------------------------------------------------------------
+# Permit OS patching (mutable distros) or update staging (immutable distros)
+maint_apply_updates: false
+# Patching mode: check_only | security | all
+maint_patch_mode: security
+# Explicit staging toggle for Flatcar / Fedora CoreOS / MicroOS
+maint_stage_update: false
+
+# OS packages exempted/ignored during OS patching
+maint_os_exempt_packages: []
+
+# Per-manager map of extra packages exempted when *_upgrade_all toggles are enabled
+# Example:
+#   maint_extra_exempt_packages:
+#     npm: ["pm2"]
+#     uv: ["ruff"]
+maint_extra_exempt_packages: {}
+
+# Risky update guardrails evaluated in preflight and enforced before maintain.yml mutates
+# Action when a pending update matches: fail | skip | warn
+maint_risky_update_action: fail
+maint_allow_risky_updates: false
+maint_risky_packages: []
+# Example rules:
+# maint_risky_packages:
+#   - name: "docker-ce"
+#     scope: os
+#     reason: "Engine upgrades restart running containers"
+#   - name: "postgresql*"
+#     scope: os
+#     max_version: "16.99.99"
+#     reason: "PostgreSQL 17 requires pg_upgrade data migration"
+#   - name: "nodejs"
+#     scope: all
+#     block_major_upgrade: true
+#     reason: "Hosted apps are validated on the current Node LTS major"
+
+# ------------------------------------------------------------------------------
+# Extra / non-OS package managers (strictly opt-in)
+# ------------------------------------------------------------------------------
+maint_extra_packages_enabled: false
+# Behavior when a configured manager binary is missing: warn | fail
+maint_extra_pkg_missing_manager_action: warn
+# maint_extra_pkg_user: "{{ ansible_user }}"
+
+# Node.js global packages
+maint_npm_packages: []
+maint_npm_update_all_global: false
+maint_pnpm_packages: []
+maint_yarn_packages: []
+maint_bun_packages: []
+
+# Python: uv tools, pipx, and venv-scoped pip (PEP 668 safe)
+maint_uv_tools: []
+maint_uv_upgrade_all_tools: false
+maint_uv_self_update: false
+maint_pipx_packages: []
+maint_pipx_upgrade_all: false
+maint_pip_packages: []
+maint_pip_allow_system_packages: false
+
+# Other user-space ecosystems
+maint_cargo_packages: []
+maint_go_packages: []
+maint_gem_packages: []
+
+# Universal Linux app managers
+maint_flatpak_enabled: false
+maint_flatpak_packages: []
+maint_snap_enabled: false
+maint_snap_packages: []
+
+# Generic safe escape hatch (argv list only, never shell strings)
+maint_custom_updaters: []
+# Example:
+# maint_custom_updaters:
+#   - name: "Update GitHub CLI extensions"
+#     check_bin: gh
+#     argv: ["gh", "extension", "upgrade", "--all"]
+#     user: "{{ ansible_user }}"
+
+# ------------------------------------------------------------------------------
+# Homebrew / Linuxbrew maintenance (strictly opt-in)
+# ------------------------------------------------------------------------------
+# Opt host into read-only Homebrew inspection and permit explicit action toggles below
+maint_homebrew_enabled: false
+maint_homebrew_fail_if_missing: false
+# maint_homebrew_bin: /opt/homebrew/bin/brew
+# maint_homebrew_user: admin
+
+# Independent action toggles (all default to false)
+maint_homebrew_update_self: false
+maint_homebrew_upgrade_formulae: false
+maint_homebrew_formulae: []
+maint_homebrew_exempt_formulae: []
+maint_homebrew_upgrade_casks: false
+maint_homebrew_casks: []
+maint_homebrew_exempt_casks: []
+maint_homebrew_cask_greedy: false
+maint_homebrew_cleanup: false
+maint_homebrew_prune_days: 14
+maint_homebrew_autoremove: false
+maint_homebrew_doctor_check: false
+
+# ------------------------------------------------------------------------------
+# Stale service restarts
+# ------------------------------------------------------------------------------
+# Policy for services running old shared libraries: report | allowlist | safe_only
+maint_service_restart_policy: report
+maint_service_restart_allow: []
+maint_service_restart_exclude:
+  - "dbus*"
+  - "systemd-*"
+  - "networking*"
+  - "NetworkManager*"
+  - "sshd*"
+  - "docker*"
+  - "containerd*"
+  - "podman*"
+  - "postgresql*"
+  - "mariadb*"
+  - "mysql*"
+  - "gitea-runner*"
+  - "tailscaled*"
+
+# ------------------------------------------------------------------------------
+# Cleanup, container maintenance, and optional hooks
+# ------------------------------------------------------------------------------
+maint_cleanup_pkg_autoremove: false
+maint_cleanup_pkg_cache: false
+maint_cleanup_old_kernels: false
+maint_keep_kernels: 2
+maint_journal_vacuum_enabled: false
+maint_journal_max_size: "500M"
+maint_journal_max_age: "30d"
+maint_container_prune_enabled: false
+
+# Optional pre/post maintenance hooks (executed with no_log support)
+# maint_pre_patch_hook: ""
+# maint_post_patch_hook: ""
+
+# ------------------------------------------------------------------------------
+# Rolling OS reboots, control-node protection, and verification
+# ------------------------------------------------------------------------------
+maint_reboot: false
+maint_reboot_batch_size: 1
+maint_reboot_timeout: 900
+maint_require_reboot_needed: true
+maint_allow_unneeded_reboot: false
+maint_allow_lxc_reboot: false
+
+# Control-node self-awareness: auto | true | false
+maint_is_control_node: auto
+# Policy for control node (and its hosting hypervisor): defer | schedule | fail
+maint_control_node_reboot_policy: defer
+maint_control_node_reboot_delay_minutes: 1
+
+# Optional generic drain/resume hooks around reboots
+# maint_drain_command: ""
+# maint_resume_command: ""
+
+# Systemd / OpenRC service units asserted healthy in playbooks/verify.yml
+maint_verify_services: []
+
+# ------------------------------------------------------------------------------
+# Optional Gitea Actions runner maintenance
+# ------------------------------------------------------------------------------
+maint_gitea_runner_enabled: false
+maint_gitea_runner_maintenance: false
+maint_gitea_runner_update_image: false
+# Must be digest-pinned (name@sha256:<64 hex>); mutable tags like :latest are refused
+# maint_gitea_runner_image: "docker.io/gitea/act_runner@sha256:REPLACE_WITH_64_HEX_DIGEST"
+maint_gitea_runner_service: gitea-runner
+maint_gitea_runner_container: gitea-runner
+maint_gitea_runner_allow_undrained: false
+# maint_gitea_runner_drain_command: ""
+# maint_gitea_runner_resume_command: ""

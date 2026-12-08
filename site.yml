@@ -1,0 +1,15 @@
+---
+- name: Run read-only fleet preflight inspection
+  ansible.builtin.import_playbook: playbooks/preflight.yml
+
+- name: Run fleet maintenance waves
+  ansible.builtin.import_playbook: playbooks/maintain.yml
+
+- name: Run gated rolling reboots when explicitly enabled
+  ansible.builtin.import_playbook: playbooks/reboot.yml
+  vars:
+    maint_site_mode: true
+  when: maint_reboot | default(false) | bool
+
+- name: Run read-only post-maintenance verification
+  ansible.builtin.import_playbook: playbooks/verify.yml

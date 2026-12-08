@@ -1,0 +1,118 @@
+---
+- name: Validate maint_is_control_node setting
+  ansible.builtin.assert:
+    that:
+      - (maint_is_control_node | string | lower) in ['auto', 'true', 'false']
+    fail_msg: >-
+      Invalid maint_is_control_node value '{{ maint_is_control_node }}' on
+      {{ inventory_hostname }}. Allowed values: auto, true, false.
+  changed_when: false
+
+- name: Gather network and hostname facts on control node once
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "network"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+  register: _maint_ctrl_setup
+
+- name: Read control node machine-id once when available
+  ansible.builtin.slurp:
+    src: /etc/machine-id
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+  failed_when: false
+  register: _maint_ctrl_machine_id_raw
+
+- name: Cache control node identity for comparison across all hosts
+  ansible.builtin.set_fact:
+    _maint_control_node_identity:
+      machine_id: >-
+        {{
+          (_maint_ctrl_machine_id_raw.content | b64decode | trim)
+          if (_maint_ctrl_machine_id_raw.content is defined and _maint_ctrl_machine_id_raw.content | length > 0)
+          else ''
+        }}
+      hostnames: >-
+        {{
+          [
+            _maint_ctrl_setup.ansible_facts.fqdn | default('') | lower,
+            _maint_ctrl_setup.ansible_facts.hostname | default('') | lower,
+            _maint_ctrl_setup.ansible_facts.nodename | default('') | lower
+          ]
+          | reject('equalto', '')
+          | unique
+          | list
+        }}
+      ips: >-
+        {{
+          (
+            (_maint_ctrl_setup.ansible_facts.all_ipv4_addresses | default([]))
+            + (_maint_ctrl_setup.ansible_facts.all_ipv6_addresses | default([]))
+          )
+          | reject('match', '^(127\\.|::1$|fe80:)')
+          | unique
+          | list
+        }}
+  run_once: true
+
+- name: Read target host machine-id for control-node comparison when facts are available
+  ansible.builtin.slurp:
+    src: /etc/machine-id
+  check_mode: false
+  failed_when: false
+  register: _maint_target_machine_id_raw
+  when:
+    - (maint_is_control_node | string | lower) == 'auto'
+    - maint_control_node_check_machine_id | default(true) | bool
+    - not (maint_raw_mode | default(false) | bool)
+    - (ansible_facts | default({}) | length) > 0
+    - ansible_facts.get('system', '') == 'Linux'
+
+- name: Compute control-node detection fact for host
+  ansible.builtin.set_fact:
+    maint_detected_control_node: >-
+      {%- if (maint_is_control_node | string | lower) in ['true', 'false'] -%}
+        {{ maint_is_control_node | bool }}
+      {%- else -%}
+        {%- set target_mid = (
+          (_maint_target_machine_id_raw.content | b64decode | trim)
+          if (_maint_target_machine_id_raw is defined
+              and _maint_target_machine_id_raw.content is defined
+              and _maint_target_machine_id_raw.content | length > 0)
+          else ''
+        ) -%}
+        {%- set ctrl_mid = _maint_control_node_identity.machine_id | default('') -%}
+        {%- set ctrl_names = _maint_control_node_identity.hostnames | default([]) -%}
+        {%- set ctrl_ips = _maint_control_node_identity.ips | default([]) -%}
+        {%- set target_names = [
+          inventory_hostname | lower,
+          ansible_host | default('') | lower,
+          ansible_facts.get('fqdn', '') | lower,
+          ansible_facts.get('hostname', '') | lower,
+          ansible_facts.get('nodename', '') | lower
+        ] | reject('equalto', '') | unique | list -%}
+        {%- set target_ips = (
+          ([ansible_host | default('')] if (ansible_host is defined and ansible_host | length > 0) else [])
+          + ansible_facts.get('all_ipv4_addresses', [])
+          + ansible_facts.get('all_ipv6_addresses', [])
+        ) | reject('match', '^(127\\.|::1$|fe80:)') | unique | list -%}
+        {{
+          (ansible_connection | default('') == 'local')
+          or (inventory_hostname == 'localhost')
+          or (ansible_host | default('') in ['127.0.0.1', '::1', 'localhost'])
+          or (ctrl_mid | length > 0 and target_mid | length > 0 and ctrl_mid == target_mid)
+          or ((target_names | intersect(ctrl_names) | length) > 0)
+          or ((target_ips | intersect(ctrl_ips) | length) > 0)
+        }}
+      {%- endif -%}
+    maint_control_node_detection_ran: true
+
+- name: Normalize maint_detected_control_node to strict boolean
+  ansible.builtin.set_fact:
+    maint_detected_control_node: "{{ maint_detected_control_node | bool }}"

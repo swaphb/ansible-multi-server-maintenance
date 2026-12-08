@@ -1,0 +1,128 @@
+# Example multi-distro inventory.
+# Copy to inventory/hosts.yml (gitignored) and replace placeholder IPs and hosts.
+all:
+  vars:
+    ansible_become: true
+    # Additive group-level dependencies (merged across all groups a host belongs to; never clobbers)
+    maint_group_dependencies:
+      pve_01_guests: ["pve-01"]
+      pve_02_guests: ["pve-02"]
+      pangolin_dependents: ["pangolin-01"]
+    # Anti-affinity / HA groups: never reboot more than 1 member concurrently
+    maint_ha_groups:
+      - proxmox_nodes
+  children:
+    debian:
+      vars:
+        maint_distro_profile: debian
+        ansible_user: debian
+      hosts:
+        pve-01:
+          ansible_host: 192.0.2.2
+          ansible_user: root
+          maint_hypervisor_type: proxmox
+        pve-02:
+          ansible_host: 192.0.2.3
+          ansible_user: root
+          maint_hypervisor_type: proxmox
+        pangolin-01:
+          ansible_host: 192.0.2.5
+        web-01:
+          ansible_host: 192.0.2.10
+          maint_hypervisor: pve-01
+          maint_depends_on:
+            - pangolin-01
+        lxc-proxy-01:
+          ansible_host: 192.0.2.11
+          maint_is_lxc: true
+          maint_hypervisor: pve-02
+          maint_vmid: 101
+          maint_depends_on:
+            - pangolin-01
+    redhat:
+      vars:
+        maint_distro_profile: redhat
+        ansible_user: rocky
+      hosts:
+        app-01:
+          ansible_host: 192.0.2.20
+          maint_os_exempt_packages:
+            - "postgresql*"
+          maint_risky_packages:
+            - name: "docker-ce"
+              reason: "Docker engine upgrades restart running containers"
+            - name: "nodejs"
+              max_version: "22.99.99"
+              reason: "Served app validated on Node 22 LTS only"
+    alpine:
+      vars:
+        maint_distro_profile: alpine
+        ansible_user: alpine
+      hosts:
+        edge-01:
+          ansible_host: 192.0.2.30
+    suse:
+      vars:
+        maint_distro_profile: suse
+        ansible_user: opensuse
+      hosts: {}
+    arch:
+      vars:
+        maint_distro_profile: arch
+        ansible_user: arch
+      hosts: {}
+    flatcar:
+      vars:
+        maint_distro_profile: flatcar
+        ansible_user: core
+      hosts:
+        ci-runner-01:
+          ansible_host: 192.0.2.40
+          maint_gitea_runner_enabled: true
+        utility-01:
+          ansible_host: 192.0.2.41
+    fedora_coreos:
+      vars:
+        maint_distro_profile: fedora_coreos
+        ansible_user: core
+      hosts: {}
+    microos:
+      vars:
+        maint_distro_profile: microos
+        ansible_user: root
+      hosts: {}
+    macos:
+      vars:
+        maint_distro_profile: macos
+        ansible_user: admin
+        ansible_become: false
+        maint_homebrew_enabled: true
+      hosts:
+        mac-mini-01:
+          ansible_host: 192.0.2.50
+    proxmox_nodes:
+      hosts:
+        pve-01: {}
+        pve-02: {}
+    pve_01_guests:
+      hosts:
+        app-01: {}
+        ci-runner-01: {}
+    pve_02_guests:
+      hosts:
+        utility-01: {}
+    pangolin_dependents:
+      hosts:
+        app-01: {}
+        ci-runner-01: {}
+    homebrew_hosts:
+      vars:
+        maint_homebrew_enabled: true
+      hosts:
+        web-01: {}
+        mac-mini-01: {}
+    gitea_runners:
+      vars:
+        maint_gitea_runner_enabled: true
+      hosts:
+        ci-runner-01: {}

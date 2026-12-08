@@ -1,0 +1,128 @@
+---
+# Snap package maintenance (opt-in)
+
+- name: Check whether snap binary is available
+  ansible.builtin.command:
+    argv:
+      - /bin/sh
+      - -c
+      - 'command -v "$1"'
+      - sh
+      - snap
+  environment:
+    PATH: "{{ extra_packages_effective_path }}"
+  register: extra_packages_snap_bin
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Warn when snap is missing and action is warn
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: snap binary not found on host; skipping Snap maintenance.
+  when:
+    - extra_packages_snap_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'warn'
+
+- name: Fail when snap is missing and action is fail
+  ansible.builtin.fail:
+    msg: >-
+      snap binary not found on host and
+      maint_extra_pkg_missing_manager_action is 'fail'.
+  when:
+    - extra_packages_snap_bin.rc != 0
+    - maint_extra_pkg_missing_manager_action == 'fail'
+
+- name: Run Snap maintenance when snap is available
+  when: extra_packages_snap_bin.rc == 0
+  become: true
+  block:
+    - name: Inspect pending Snap refreshes
+      ansible.builtin.command:
+        argv:
+          - snap
+          - refresh
+          - --list
+      register: extra_packages_snap_list_res
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Compute Snap target list and exemptions
+      ansible.builtin.set_fact:
+        extra_packages_snap_configured: >-
+          {%- set pkgs = [] -%}
+          {%- for item in maint_snap_packages -%}
+            {%- set _ = pkgs.append(item.name if (item is mapping) else item) -%}
+          {%- endfor -%}
+          {{ pkgs }}
+        extra_packages_snap_exempt: "{{ maint_extra_exempt_packages.snap | default([]) }}"
+        extra_packages_snap_pending: >-
+          {%- set snaps = [] -%}
+          {%- for line in extra_packages_snap_list_res.stdout_lines | default([]) -%}
+            {%- if (line | trim | length > 0) and (not line.startswith('Name ')) and ('All snaps up to date' not in line) -%}
+              {%- set _ = snaps.append(line.split()[0]) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ snaps }}
+
+    - name: Compute non-exempt pending Snap packages
+      ansible.builtin.set_fact:
+        extra_packages_snap_filtered_pending: >-
+          {{ extra_packages_snap_pending | difference(extra_packages_snap_exempt) }}
+
+    - name: Report Snap refresh status in check mode
+      ansible.builtin.debug:
+        msg: >-
+          [check mode] Snap pending refreshes: {{ extra_packages_snap_pending }};
+          configured packages: {{ extra_packages_snap_configured }};
+          exempt: {{ extra_packages_snap_exempt }}.
+      when: ansible_check_mode
+
+    - name: Refresh explicitly configured Snap packages
+      ansible.builtin.command:
+        argv: "{{ ['snap', 'refresh'] + extra_packages_snap_configured }}"
+      register: extra_packages_snap_explicit_res
+      changed_when: >-
+        'all snaps up to date' not in (
+          ((extra_packages_snap_explicit_res.stdout | default('')) ~ (extra_packages_snap_explicit_res.stderr | default(''))) | lower
+        )
+        and 'has no updates available' not in (
+          ((extra_packages_snap_explicit_res.stdout | default('')) ~ (extra_packages_snap_explicit_res.stderr | default(''))) | lower
+        )
+      when:
+        - not ansible_check_mode
+        - extra_packages_snap_configured | length > 0
+
+    - name: Refresh all Snap packages when no exemptions apply
+      ansible.builtin.command:
+        argv:
+          - snap
+          - refresh
+      register: extra_packages_snap_all_res
+      changed_when: >-
+        'all snaps up to date' not in (
+          ((extra_packages_snap_all_res.stdout | default('')) ~ (extra_packages_snap_all_res.stderr | default(''))) | lower
+        )
+      when:
+        - not ansible_check_mode
+        - extra_packages_snap_configured | length == 0
+        - extra_packages_snap_exempt | length == 0
+
+    - name: Refresh non-exempt pending Snap packages when exemptions apply
+      ansible.builtin.command:
+        argv: "{{ ['snap', 'refresh'] + extra_packages_snap_filtered_pending }}"
+      register: extra_packages_snap_filtered_res
+      changed_when: >-
+        'all snaps up to date' not in (
+          ((extra_packages_snap_filtered_res.stdout | default('')) ~ (extra_packages_snap_filtered_res.stderr | default(''))) | lower
+        )
+        and 'has no updates available' not in (
+          ((extra_packages_snap_filtered_res.stdout | default('')) ~ (extra_packages_snap_filtered_res.stderr | default(''))) | lower
+        )
+      when:
+        - not ansible_check_mode
+        - extra_packages_snap_configured | length == 0
+        - extra_packages_snap_exempt | length > 0
+        - extra_packages_snap_filtered_pending | length > 0

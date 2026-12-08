@@ -1,0 +1,83 @@
+---
+- name: Preflight control-node detection and dependency graph validation
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Detect Ansible control node
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: control_node.yml
+
+    - name: Validate dependency graph and compute tiers and blast radius
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: dependency_graph.yml
+      vars:
+        maint_graph_mode: preflight
+        maint_dependency_mode: preflight
+
+- name: Read-only fleet preflight inspection
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Verify OS identity against distro profile
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: os_identity.yml
+
+    - name: Run host health, capacity, update, and stale-service checks
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: health_checks.yml
+
+    - name: Inspect Homebrew outdated packages (read-only)
+      ansible.builtin.include_role:
+        name: homebrew_maintenance
+      vars:
+        maint_homebrew_inspect_only: true
+      when: maint_homebrew_enabled | default(false) | bool
+
+    - name: Evaluate risky package updates (report-only in preflight)
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: risky_updates.yml
+      vars:
+        maint_enforce_risky_gate: false
+
+    - name: Inspect container runtime health (read-only)
+      ansible.builtin.include_role:
+        name: container_maintenance
+      vars:
+        maint_container_prune_enabled: false
+      when: maint_container_check_enabled | default(false) | bool
+
+    - name: Inspect Gitea Actions runner health (read-only)
+      ansible.builtin.include_role:
+        name: gitea_runner_maintenance
+      vars:
+        maint_gitea_runner_update_image: false
+      when:
+        - maint_gitea_runner_enabled | default(false) | bool
+        - maint_gitea_runner_maintenance | default(false) | bool
+
+    - name: Emit per-host preflight summary
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          distro_profile: "{{ maint_effective_distro | default(maint_distro_profile | default('auto')) }}"
+          os_version: "{{ maint_os_version | default('unknown') }}"
+          kernel: "{{ maint_kernel_version | default('unknown') }}"
+          is_lxc: "{{ maint_effective_is_lxc | default(maint_is_lxc | default(false)) }}"
+          is_control_node: "{{ maint_detected_control_node | default(false) }}"
+          is_control_node_ancestor: "{{ maint_is_control_node_ancestor | default(false) }}"
+          wave_tier: "{{ maint_wave_tier | default('unassigned') }}"
+          wave_group: "{{ maint_wave_group | default('unassigned') }}"
+          dependencies: "{{ maint_resolved_depends_on | default([]) }}"
+          dependents: "{{ maint_resolved_dependents | default([]) }}"
+          pending_updates_count: "{{ maint_pending_updates | default([]) | length }}"
+          risky_updates_count: "{{ maint_risky_flagged | default(maint_flagged_risky_updates | default([])) | length }}"
+          reboot_required: "{{ maint_reboot_required | default(false) }}"
+          stale_services: "{{ maint_stale_services | default([]) }}"
+          failed_units: "{{ maint_failed_units | default([]) }}"
+          homebrew_enabled: "{{ maint_homebrew_enabled | default(false) | bool }}"
+          gitea_runner_enabled: "{{ maint_gitea_runner_enabled | default(false) | bool }}"

@@ -1,0 +1,105 @@
+---
+- name: Plan maintenance waves and detect control node
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Initialize shared failed hosts tracker
+      ansible.builtin.set_fact:
+        maint_wave_failed_hosts: []
+      delegate_to: localhost
+      delegate_facts: true
+      run_once: true
+
+    - name: Detect Ansible control node
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: control_node.yml
+
+    - name: Build dependency graph and dynamic maintenance wave groups
+      ansible.builtin.include_role:
+        name: preflight
+        tasks_from: dependency_graph.yml
+      vars:
+        maint_graph_mode: maintain
+        maint_dependency_mode: maintain
+
+- name: Maintain wave 0
+  hosts: maint_wave_0
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 0
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 1
+  hosts: maint_wave_1
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 1
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 2
+  hosts: maint_wave_2
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 2
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 3
+  hosts: maint_wave_3
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 3
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 4
+  hosts: maint_wave_4
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 4
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 5
+  hosts: maint_wave_5
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 5
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 6
+  hosts: maint_wave_6
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 6
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain wave 7
+  hosts: maint_wave_7
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance wave 7
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml
+
+- name: Maintain control-node final wave
+  hosts: maint_wave_control
+  gather_facts: false
+  serial: "{{ maint_batch_size | default('100%') }}"
+  max_fail_percentage: "{{ maint_max_fail_percentage | default(100) }}"
+  tasks:
+    - name: Execute maintenance control-node wave
+      ansible.builtin.import_tasks: tasks/maintain_wave.yml

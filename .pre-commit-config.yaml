@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gitleaks
+        name: Gitleaks secret scan
+        entry: gitleaks protect --staged --config .gitleaks.toml --redact --verbose
+        language: system
+        pass_filenames: false
+      - id: yamllint
+        name: YAML lint
+        entry: yamllint -c .yamllint .
+        language: system
+        types: [yaml]
+        pass_filenames: false

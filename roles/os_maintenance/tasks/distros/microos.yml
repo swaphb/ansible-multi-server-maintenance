@@ -1,0 +1,57 @@
+---
+# openSUSE MicroOS is immutable: stage updates into a new Btrfs snapshot without rebooting.
+- name: Inspect current transactional-update status
+  ansible.builtin.command:
+    argv:
+      - transactional-update
+      - status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_microos_pre_status
+
+- name: Report openSUSE MicroOS transactional-update skipped in check mode
+  ansible.builtin.debug:
+    msg: >-
+      Check mode on MicroOS {{ inventory_hostname }}: skipped
+      'transactional-update --non-interactive {{ "patch" if maint_patch_mode == "security" else "up" }}'.
+  when: ansible_check_mode
+
+- name: Stage transactional-update snapshot without rebooting
+  ansible.builtin.command:
+    argv:
+      - transactional-update
+      - --non-interactive
+      - "{{ 'patch' if maint_patch_mode == 'security' else 'up' }}"
+  register: _maint_microos_apply_res
+  changed_when: >-
+    'No changes' not in (_maint_microos_apply_res.stdout | default(''))
+    and 'Nothing to do.' not in (_maint_microos_apply_res.stdout | default(''))
+  when:
+    - not ansible_check_mode
+    - maint_stage_update | default(false) | bool or maint_apply_updates | default(false) | bool
+
+- name: Re-read transactional-update status after staging
+  ansible.builtin.command:
+    argv:
+      - transactional-update
+      - status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_microos_post_status
+
+- name: Refresh openSUSE MicroOS reboot-required fact
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {{
+        ('reboot' in (_maint_microos_post_status.stdout | default('') | lower))
+        or ('pending' in (_maint_microos_post_status.stdout | default('') | lower))
+      }}
+    maint_reboot_reason: >-
+      {{
+        'pending transactional-update snapshot'
+        if (('reboot' in (_maint_microos_post_status.stdout | default('') | lower))
+            or ('pending' in (_maint_microos_post_status.stdout | default('') | lower)))
+        else 'none'
+      }}

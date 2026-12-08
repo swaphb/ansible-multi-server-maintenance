@@ -1,0 +1,430 @@
+---
+# Python package managers: uv, pipx, and venv-scoped pip (with PEP 668 guard)
+
+# --- uv ---
+- name: Manage uv tools and self-update
+  when: >-
+    (maint_uv_tools | length > 0)
+    or (maint_uv_upgrade_all_tools | bool)
+    or (maint_uv_self_update | bool)
+  block:
+    - name: Check whether uv binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - uv
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_uv_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when uv is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: uv binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping uv maintenance.
+      when:
+        - extra_packages_uv_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when uv is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          uv binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_uv_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Run uv maintenance when uv is available
+      when: extra_packages_uv_bin.rc == 0
+      block:
+        - name: Inspect installed uv tools
+          ansible.builtin.command:
+            argv:
+              - uv
+              - tool
+              - list
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_uv_list_res
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+        - name: Parse installed uv tool names and apply exemptions
+          ansible.builtin.set_fact:
+            extra_packages_uv_installed: >-
+              {%- set tools = [] -%}
+              {%- for line in extra_packages_uv_list_res.stdout_lines | default([]) -%}
+                {%- if (line | length > 0) and (not line.startswith('-')) and (not line.startswith(' ')) and ('No tools installed' not in line) -%}
+                  {%- set _ = tools.append(line.split()[0]) -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {{ tools }}
+            extra_packages_uv_exempt: >-
+              {{
+                (maint_extra_exempt_packages.uv | default([]))
+                + (
+                    maint_risky_skip_packages.uv
+                    if (maint_risky_skip_packages is defined and maint_risky_skip_packages is mapping and maint_risky_skip_packages.uv is defined)
+                    else []
+                  )
+              }}
+
+        - name: Compute non-exempt installed uv tools
+          ansible.builtin.set_fact:
+            extra_packages_uv_upgrade_targets: >-
+              {{ extra_packages_uv_installed | difference(extra_packages_uv_exempt) }}
+
+        - name: Report uv maintenance plan in check mode
+          ansible.builtin.debug:
+            msg: >-
+              [check mode] uv installed tools: {{ extra_packages_uv_installed }};
+              configured tools: {{ maint_uv_tools }};
+              upgrade_all={{ maint_uv_upgrade_all_tools | bool }};
+              exempt={{ extra_packages_uv_exempt }};
+              planned upgrade_all targets={{ extra_packages_uv_upgrade_targets }};
+              self_update={{ maint_uv_self_update | bool }}.
+          when: ansible_check_mode
+
+        - name: Run uv self update when enabled
+          ansible.builtin.command:
+            argv:
+              - uv
+              - self
+              - update
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_uv_self_res
+          changed_when: >-
+            'already on the latest' not in (
+              ((extra_packages_uv_self_res.stdout | default('')) ~ (extra_packages_uv_self_res.stderr | default(''))) | lower
+            )
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_uv_self_update | bool
+
+        - name: Upgrade explicitly configured uv tools
+          ansible.builtin.command:
+            argv: >-
+              {{
+                ['uv', 'tool', 'install', '--force', (item.name ~ '==' ~ (item.version | string))]
+                if (item is mapping and (item.version | default('') | string | trim | length > 0))
+                else ['uv', 'tool', 'upgrade', (item.name if (item is mapping) else item)]
+              }}
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ maint_uv_tools }}"
+          loop_control:
+            label: "{{ item.name if (item is mapping) else item }}"
+          register: extra_packages_uv_tool_res
+          changed_when: >-
+            'nothing to upgrade' not in (
+              ((extra_packages_uv_tool_res.stdout | default('')) ~ (extra_packages_uv_tool_res.stderr | default(''))) | lower
+            )
+          become: >-
+            {{
+              (item.become | default(false) | bool)
+              or (
+                ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                != (ansible_user | default(ansible_user_id) | string)
+              )
+            }}
+          become_user: >-
+            {{
+              (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+              if (
+                not (item.become | default(false) | bool)
+                and (
+                  ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                  != (ansible_user | default(ansible_user_id) | string)
+                )
+              )
+              else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+            }}
+          when:
+            - not ansible_check_mode
+            - maint_uv_tools | length > 0
+
+        - name: Upgrade all uv tools when no exemptions apply
+          ansible.builtin.command:
+            argv:
+              - uv
+              - tool
+              - upgrade
+              - --all
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_uv_all_res
+          changed_when: >-
+            'nothing to upgrade' not in (
+              ((extra_packages_uv_all_res.stdout | default('')) ~ (extra_packages_uv_all_res.stderr | default(''))) | lower
+            )
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_uv_upgrade_all_tools | bool
+            - extra_packages_uv_exempt | length == 0
+
+        - name: Upgrade non-exempt uv tools individually
+          ansible.builtin.command:
+            argv:
+              - uv
+              - tool
+              - upgrade
+              - "{{ item }}"
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ extra_packages_uv_upgrade_targets }}"
+          register: extra_packages_uv_filtered_res
+          changed_when: >-
+            'nothing to upgrade' not in (
+              ((extra_packages_uv_filtered_res.stdout | default('')) ~ (extra_packages_uv_filtered_res.stderr | default(''))) | lower
+            )
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_uv_upgrade_all_tools | bool
+            - extra_packages_uv_exempt | length > 0
+            - extra_packages_uv_upgrade_targets | length > 0
+
+# --- pipx ---
+- name: Manage pipx packages
+  when: (maint_pipx_packages | length > 0) or (maint_pipx_upgrade_all | bool)
+  block:
+    - name: Check whether pipx binary is available
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - 'command -v "$1"'
+          - sh
+          - pipx
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      register: extra_packages_pipx_bin
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      become: "{{ extra_packages_default_become | bool }}"
+      become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+    - name: Warn when pipx is missing and action is warn
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: pipx binary not found in PATH for user '{{ maint_extra_pkg_user }}';
+          skipping pipx maintenance.
+      when:
+        - extra_packages_pipx_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'warn'
+
+    - name: Fail when pipx is missing and action is fail
+      ansible.builtin.fail:
+        msg: >-
+          pipx binary not found in PATH for user '{{ maint_extra_pkg_user }}'
+          and maint_extra_pkg_missing_manager_action is 'fail'.
+      when:
+        - extra_packages_pipx_bin.rc != 0
+        - maint_extra_pkg_missing_manager_action == 'fail'
+
+    - name: Run pipx maintenance when pipx is available
+      when: extra_packages_pipx_bin.rc == 0
+      block:
+        - name: Inspect installed pipx packages
+          ansible.builtin.command:
+            argv:
+              - pipx
+              - list
+              - --json
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_pipx_list_res
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+
+        - name: Parse installed pipx packages and apply exemptions
+          ansible.builtin.set_fact:
+            extra_packages_pipx_installed: >-
+              {{
+                ((extra_packages_pipx_list_res.stdout | from_json).venvs | default({})).keys() | list
+                if (extra_packages_pipx_list_res.rc == 0 and (extra_packages_pipx_list_res.stdout | default('') | trim | length > 0))
+                else []
+              }}
+            extra_packages_pipx_exempt: >-
+              {{
+                (maint_extra_exempt_packages.pipx | default([]))
+                + (
+                    maint_risky_skip_packages.pipx
+                    if (maint_risky_skip_packages is defined and maint_risky_skip_packages is mapping and maint_risky_skip_packages.pipx is defined)
+                    else []
+                  )
+              }}
+
+        - name: Compute non-exempt installed pipx packages
+          ansible.builtin.set_fact:
+            extra_packages_pipx_upgrade_targets: >-
+              {{ extra_packages_pipx_installed | difference(extra_packages_pipx_exempt) }}
+
+        - name: Report pipx maintenance plan in check mode
+          ansible.builtin.debug:
+            msg: >-
+              [check mode] pipx installed packages: {{ extra_packages_pipx_installed }};
+              configured packages: {{ maint_pipx_packages }};
+              upgrade_all={{ maint_pipx_upgrade_all | bool }};
+              exempt={{ extra_packages_pipx_exempt }};
+              planned upgrade_all targets={{ extra_packages_pipx_upgrade_targets }}.
+          when: ansible_check_mode
+
+        - name: Upgrade explicitly configured pipx packages
+          ansible.builtin.command:
+            argv:
+              - pipx
+              - upgrade
+              - "{{ item.name if (item is mapping) else item }}"
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ maint_pipx_packages }}"
+          loop_control:
+            label: "{{ item.name if (item is mapping) else item }}"
+          register: extra_packages_pipx_pkg_res
+          changed_when: >-
+            'already at latest version' not in (
+              ((extra_packages_pipx_pkg_res.stdout | default('')) ~ (extra_packages_pipx_pkg_res.stderr | default(''))) | lower
+            )
+          become: >-
+            {{
+              (item.become | default(false) | bool)
+              or (
+                ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                != (ansible_user | default(ansible_user_id) | string)
+              )
+            }}
+          become_user: >-
+            {{
+              (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+              if (
+                not (item.become | default(false) | bool)
+                and (
+                  ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+                  != (ansible_user | default(ansible_user_id) | string)
+                )
+              )
+              else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+            }}
+          when:
+            - not ansible_check_mode
+            - maint_pipx_packages | length > 0
+
+        - name: Upgrade all pipx packages when no exemptions apply
+          ansible.builtin.command:
+            argv:
+              - pipx
+              - upgrade-all
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          register: extra_packages_pipx_all_res
+          changed_when: >-
+            'upgraded package' in (
+              ((extra_packages_pipx_all_res.stdout | default('')) ~ (extra_packages_pipx_all_res.stderr | default(''))) | lower
+            )
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_pipx_upgrade_all | bool
+            - extra_packages_pipx_exempt | length == 0
+
+        - name: Upgrade non-exempt pipx packages individually
+          ansible.builtin.command:
+            argv:
+              - pipx
+              - upgrade
+              - "{{ item }}"
+          environment:
+            PATH: "{{ extra_packages_effective_path }}"
+          loop: "{{ extra_packages_pipx_upgrade_targets }}"
+          register: extra_packages_pipx_filtered_res
+          changed_when: >-
+            'already at latest version' not in (
+              ((extra_packages_pipx_filtered_res.stdout | default('')) ~ (extra_packages_pipx_filtered_res.stderr | default(''))) | lower
+            )
+          become: "{{ extra_packages_default_become | bool }}"
+          become_user: "{{ maint_extra_pkg_user if (extra_packages_default_become | bool) else omit }}"
+          when:
+            - not ansible_check_mode
+            - maint_pipx_upgrade_all | bool
+            - extra_packages_pipx_exempt | length > 0
+            - extra_packages_pipx_upgrade_targets | length > 0
+
+# --- pip (with strict PEP 668 guard) ---
+- name: Manage pip packages with PEP 668 protection
+  when: maint_pip_packages | length > 0
+  block:
+    - name: Enforce PEP 668 guard requiring venv unless system packages are explicitly allowed
+      ansible.builtin.assert:
+        that:
+          - >-
+            (item is mapping and (item.venv | default('') | string | trim | length > 0))
+            or (maint_pip_allow_system_packages | bool)
+        fail_msg: >-
+          PEP 668 guard: pip package entry '{{ item.name if (item is mapping) else item }}'
+          must specify a virtualenv via 'venv' unless maint_pip_allow_system_packages=true
+          is explicitly set.
+      loop: "{{ maint_pip_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+
+    - name: Install or upgrade configured pip packages
+      ansible.builtin.pip:
+        name: "{{ item.name if (item is mapping) else item }}"
+        version: "{{ item.version if (item is mapping and (item.version | default('') | string | trim | length > 0)) else omit }}"
+        state: >-
+          {{
+            'present'
+            if (item is mapping and (item.version | default('') | string | trim | length > 0))
+            else 'latest'
+          }}
+        virtualenv: "{{ item.venv if (item is mapping and (item.venv | default('') | string | trim | length > 0)) else omit }}"
+        extra_args: "{{ item.extra_args if (item is mapping and item.extra_args is defined) else omit }}"
+      environment:
+        PATH: "{{ extra_packages_effective_path }}"
+      loop: "{{ maint_pip_packages }}"
+      loop_control:
+        label: "{{ item.name if (item is mapping) else item }}"
+      become: >-
+        {{
+          (item.become | default(false) | bool)
+          or (
+            ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+            != (ansible_user | default(ansible_user_id) | string)
+          )
+        }}
+      become_user: >-
+        {{
+          (item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user)
+          if (
+            not (item.become | default(false) | bool)
+            and (
+              ((item.user if (item is mapping and item.user is defined) else maint_extra_pkg_user) | string)
+              != (ansible_user | default(ansible_user_id) | string)
+            )
+          )
+          else (item.user if (item is mapping and item.user is defined and (item.become | default(false) | bool)) else omit)
+        }}

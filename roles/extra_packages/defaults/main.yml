@@ -1,0 +1,60 @@
+---
+# Master opt-in toggle for non-OS package manager updates
+maint_extra_packages_enabled: false
+
+# Behavior when a configured package manager binary is not installed: warn | fail
+maint_extra_pkg_missing_manager_action: warn
+
+# Default user for user-space package managers
+maint_extra_pkg_user: "{{ ansible_user | default(ansible_user_id) }}"
+
+# Expanded search PATH for discovering user-space and Homebrew-managed package tools
+maint_extra_pkg_path: >-
+  {{
+    [
+      '~/.local/bin',
+      '~/.cargo/bin',
+      '~/go/bin',
+      '/usr/local/bin',
+      '/opt/homebrew/bin',
+      '/home/linuxbrew/.linuxbrew/bin',
+      '/usr/bin',
+      '/bin',
+    ] | join(':')
+  }}
+
+# Per-manager map of exempted packages (applied when *_upgrade_all toggles are enabled)
+# Example: { npm: ["pm2"], uv: ["ruff"], pipx: ["poetry"] }
+maint_extra_exempt_packages: {}
+
+# Node.js global packages (entries may be plain string or {name, version, user})
+maint_npm_packages: []
+maint_npm_update_all_global: false
+maint_pnpm_packages: []
+maint_yarn_packages: []
+maint_bun_packages: []
+
+# Python: uv tools, pipx, and venv-scoped pip
+maint_uv_tools: []
+maint_uv_upgrade_all_tools: false
+maint_uv_self_update: false
+
+maint_pipx_packages: []
+maint_pipx_upgrade_all: false
+
+maint_pip_packages: []
+maint_pip_allow_system_packages: false
+
+# Other language ecosystems
+maint_cargo_packages: []
+maint_go_packages: []
+maint_gem_packages: []
+
+# Desktop / universal Linux app managers (opt-in)
+maint_flatpak_enabled: false
+maint_flatpak_packages: []
+maint_snap_enabled: false
+maint_snap_packages: []
+
+# Generic safe escape hatch (argv list only, never shell strings)
+maint_custom_updaters: []

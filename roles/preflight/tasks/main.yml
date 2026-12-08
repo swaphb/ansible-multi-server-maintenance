@@ -1,0 +1,13 @@
+---
+- name: Detect control node when not already determined
+  ansible.builtin.include_tasks: control_node.yml
+  when: not (maint_control_node_detection_ran | default(false) | bool)
+
+- name: Verify OS identity and container virtualization type
+  ansible.builtin.include_tasks: os_identity.yml
+
+- name: Run read-only host health and update preflight checks
+  ansible.builtin.include_tasks: health_checks.yml
+
+- name: Evaluate pending updates against risky package guardrails
+  ansible.builtin.include_tasks: risky_updates.yml

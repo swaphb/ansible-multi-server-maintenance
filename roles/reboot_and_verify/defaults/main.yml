@@ -1,0 +1,38 @@
+---
+# Reboot gating and safety controls (safe-by-default)
+maint_reboot: false
+maint_reboot_timeout: 900
+maint_reboot_batch_size: 1
+maint_require_reboot_needed: true
+maint_allow_unneeded_reboot: false
+maint_allow_lxc_reboot: false
+maint_raw_mode: false
+
+# Dependency and blast-radius controls
+maint_require_dependency_ack: true
+maint_allow_dependency_disruption: false
+maint_dependency_abort_on_failure: true
+maint_verify_dependents_after_reboot: false
+maint_dependent_verify_timeout: 300
+
+# Control-node self-protection policy (defer | schedule | fail)
+maint_control_node_reboot_policy: defer
+maint_control_node_reboot_delay_minutes: 1
+
+# Optional drain and resume operator hooks (run with no_log: true)
+maint_drain_command: ""
+maint_resume_command: ""
+
+# Post-maintenance verification settings
+maint_verify_services: []
+maint_verify_fail_on_failed_units: true
+maint_verify_config_drift_paths:
+  - /etc
+
+# Optional Gitea Actions runner verification and drain/resume guards
+maint_gitea_runner_enabled: false
+maint_gitea_runner_service: gitea-runner
+maint_gitea_runner_container: gitea-runner
+maint_gitea_runner_drain_command: ""
+maint_gitea_runner_resume_command: ""
+maint_gitea_runner_allow_undrained: false

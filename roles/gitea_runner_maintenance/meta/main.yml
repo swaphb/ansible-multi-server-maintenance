@@ -1,0 +1,34 @@
+---
+galaxy_info:
+  role_name: gitea_runner_maintenance
+  author: ansible-server-maintenance
+  description: Opt-in, digest-pinned maintenance for Gitea Actions runners with drain and resume hooks
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions:
+        - all
+    - name: Ubuntu
+      versions:
+        - all
+    - name: EL
+      versions:
+        - all
+    - name: Fedora
+      versions:
+        - all
+    - name: opensuse
+      versions:
+        - all
+    - name: ArchLinux
+      versions:
+        - all
+    - name: GenericLinux
+      versions:
+        - all
+  galaxy_tags:
+    - maintenance
+    - gitea
+    - runner
+dependencies: []

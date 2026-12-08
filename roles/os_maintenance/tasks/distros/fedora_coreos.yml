@@ -1,0 +1,71 @@
+---
+# Fedora CoreOS / Silverblue is immutable: stage via rpm-ostree without rebooting.
+- name: Inspect current rpm-ostree deployment status
+  ansible.builtin.command:
+    argv:
+      - rpm-ostree
+      - status
+      - --json
+  check_mode: false
+  changed_when: false
+  register: _maint_ostree_pre_status
+
+- name: Check for available rpm-ostree updates in check mode
+  ansible.builtin.command:
+    argv:
+      - rpm-ostree
+      - upgrade
+      - --check
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_ostree_check_res
+  when: ansible_check_mode
+
+- name: Report Fedora CoreOS check-mode inspection
+  ansible.builtin.debug:
+    msg: >-
+      Check mode on Fedora CoreOS {{ inventory_hostname }}:
+      {{ _maint_ostree_check_res.stdout | default('no output') | trim }}
+  when: ansible_check_mode
+
+- name: Stage next rpm-ostree deployment without rebooting
+  ansible.builtin.command:
+    argv:
+      - rpm-ostree
+      - upgrade
+  register: _maint_ostree_upgrade_res
+  changed_when: >-
+    'No upgrade available.' not in (_maint_ostree_upgrade_res.stdout | default(''))
+  when:
+    - not ansible_check_mode
+    - maint_stage_update | default(false) | bool or maint_apply_updates | default(false) | bool
+
+- name: Re-read rpm-ostree deployment status after staging
+  ansible.builtin.command:
+    argv:
+      - rpm-ostree
+      - status
+      - --json
+  check_mode: false
+  changed_when: false
+  register: _maint_ostree_post_status
+
+- name: Refresh Fedora CoreOS reboot-required fact
+  ansible.builtin.set_fact:
+    _maint_ostree_parsed: "{{ _maint_ostree_post_status.stdout | from_json }}"
+
+- name: Publish Fedora CoreOS reboot-required status
+  ansible.builtin.set_fact:
+    maint_reboot_required: >-
+      {{
+        ((_maint_ostree_parsed.deployments | default([]) | length) > 1)
+        and (not (_maint_ostree_parsed.deployments[0].booted | default(true) | bool))
+      }}
+    maint_reboot_reason: >-
+      {{
+        'staged rpm-ostree deployment pending reboot'
+        if (((_maint_ostree_parsed.deployments | default([]) | length) > 1)
+            and (not (_maint_ostree_parsed.deployments[0].booted | default(true) | bool)))
+        else 'none'
+      }}
