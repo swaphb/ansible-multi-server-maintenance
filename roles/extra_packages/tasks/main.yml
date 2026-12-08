@@ -21,6 +21,8 @@
       check_mode: false
       changed_when: false
       become: false
+      vars:
+        ansible_become: false
 
     - name: Compute effective user-space PATH and privilege flags
       ansible.builtin.set_fact:
@@ -51,6 +53,8 @@
 
     - name: Maintain Node.js global packages
       ansible.builtin.include_tasks: managers/node.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: >-
         (maint_npm_packages | length > 0)
         or (maint_npm_update_all_global | bool)
@@ -60,6 +64,8 @@
 
     - name: Maintain Python extra packages (uv, pipx, pip)
       ansible.builtin.include_tasks: managers/python.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: >-
         (maint_uv_tools | length > 0)
         or (maint_uv_upgrade_all_tools | bool)
@@ -70,24 +76,36 @@
 
     - name: Maintain Cargo packages
       ansible.builtin.include_tasks: managers/cargo.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: maint_cargo_packages | length > 0
 
     - name: Maintain Go packages
       ansible.builtin.include_tasks: managers/go.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: maint_go_packages | length > 0
 
     - name: Maintain Ruby gem packages
       ansible.builtin.include_tasks: managers/gem.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: maint_gem_packages | length > 0
 
     - name: Maintain Flatpak packages
       ansible.builtin.include_tasks: managers/flatpak.yml
+      vars:
+        ansible_become: true
       when: maint_flatpak_enabled | bool
 
     - name: Maintain Snap packages
       ansible.builtin.include_tasks: managers/snap.yml
+      vars:
+        ansible_become: true
       when: maint_snap_enabled | bool
 
     - name: Run custom argv updaters
       ansible.builtin.include_tasks: managers/custom.yml
+      vars:
+        ansible_become: "{{ extra_packages_default_become | bool }}"
       when: maint_custom_updaters | length > 0

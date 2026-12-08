@@ -54,6 +54,8 @@
   ansible.builtin.ping:
   delegate_to: "{{ item }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   ignore_unreachable: true
   failed_when: false
@@ -93,6 +95,8 @@
   ansible.builtin.ping:
   delegate_to: "{{ item }}"
   become: false
+  vars:
+    ansible_become: false
   check_mode: false
   ignore_unreachable: true
   failed_when: false
@@ -830,6 +834,12 @@
               and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
             }}
           become_user: "{{ maint_homebrew_user | default(maint_detected_homebrew_owner, true) }}"
+          vars:
+            ansible_become: >-
+              {{
+                (maint_homebrew_user | default(maint_detected_homebrew_owner, true) | length > 0)
+                and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
+              }}
           environment:
             HOMEBREW_NO_AUTO_UPDATE: "1"
           check_mode: false
@@ -849,6 +859,12 @@
               and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
             }}
           become_user: "{{ maint_homebrew_user | default(maint_detected_homebrew_owner, true) }}"
+          vars:
+            ansible_become: >-
+              {{
+                (maint_homebrew_user | default(maint_detected_homebrew_owner, true) | length > 0)
+                and (maint_homebrew_user | default(maint_detected_homebrew_owner, true) != (ansible_user | default('')))
+              }}
           environment:
             HOMEBREW_NO_AUTO_UPDATE: "1"
           check_mode: false
@@ -911,6 +927,8 @@
           - -g
           - --json
       become: false
+      vars:
+        ansible_become: false
       check_mode: false
       changed_when: false
       failed_when: false
@@ -927,6 +945,8 @@
           - --outdated
           - --format=json
       become: false
+      vars:
+        ansible_become: false
       check_mode: false
       changed_when: false
       failed_when: false

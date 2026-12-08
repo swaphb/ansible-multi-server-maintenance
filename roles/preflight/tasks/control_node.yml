@@ -15,6 +15,9 @@
       - "network"
   delegate_to: localhost
   become: false
+  vars:
+    ansible_become: false
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
   run_once: true
   check_mode: false
   register: _maint_ctrl_setup
@@ -24,6 +27,9 @@
     src: /etc/machine-id
   delegate_to: localhost
   become: false
+  vars:
+    ansible_become: false
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
   run_once: true
   check_mode: false
   failed_when: false

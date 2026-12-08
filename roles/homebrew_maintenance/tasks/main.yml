@@ -14,6 +14,8 @@
       changed_when: false
       failed_when: false
       become: false
+      vars:
+        ansible_become: false
 
     - name: Build candidate Homebrew binary paths
       ansible.builtin.set_fact:
@@ -144,6 +146,8 @@
           changed_when: "'Already up-to-date.' not in (homebrew_maintenance_update_res.stdout | default(''))"
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when:
             - maint_homebrew_update_self | bool
             - not (maint_homebrew_inspect_only | bool)
@@ -166,6 +170,8 @@
           changed_when: false
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
 
         - name: Parse outdated Homebrew formulae and casks facts
           ansible.builtin.set_fact:
@@ -242,6 +248,8 @@
           failed_when: false
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when: maint_homebrew_doctor_check | bool
 
         - name: Warn when brew doctor reported warnings
@@ -270,6 +278,8 @@
           changed_when: true
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when:
             - not (maint_homebrew_inspect_only | bool)
             - not ansible_check_mode
@@ -300,6 +310,8 @@
           changed_when: true
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when:
             - not (maint_homebrew_inspect_only | bool)
             - not ansible_check_mode
@@ -318,6 +330,8 @@
           changed_when: (homebrew_maintenance_cleanup_res.stdout | default('') | trim | length) > 0
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when:
             - not (maint_homebrew_inspect_only | bool)
             - not ansible_check_mode
@@ -333,6 +347,8 @@
           changed_when: (homebrew_maintenance_autoremove_res.stdout | default('') | trim | length) > 0
           become: "{{ homebrew_maintenance_need_become | bool }}"
           become_user: "{{ maint_effective_homebrew_user if (homebrew_maintenance_need_become | bool) else omit }}"
+          vars:
+            ansible_become: "{{ homebrew_maintenance_need_become | bool }}"
           when:
             - not (maint_homebrew_inspect_only | bool)
             - not ansible_check_mode
