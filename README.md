@@ -14,17 +14,24 @@ All tasks use built-in Ansible modules. No `requirements.yml` or external collec
 
 ```mermaid
 flowchart TD
-    A["Preflight (playbooks/preflight.yml)"] --> B["Detect control node and hosting hypervisor"]
-    B --> C["Build dependency graph and wave schedule"]
-    C --> D["Verify OS identity, health, and pending updates"]
-    D --> E["Evaluate risky package guardrails"]
-    E --> F["Maintenance waves (playbooks/maintain.yml)"]
-    F --> G["Run waves maint_wave_0 through maint_wave_7"]
-    G --> H["Run final maint_wave_control wave"]
-    H --> I{"Is maint_reboot true?"}
-    I -->|No| K["Post-maintenance verification (playbooks/verify.yml)"]
-    I -->|Yes| J["Rolling reboots with safety guards (playbooks/reboot.yml)"]
-    J --> K
+    subgraph Preflight["1. Preflight (playbooks/preflight.yml)"]
+        direction LR
+        P1["Detect control node and hypervisor"] --> P2["Build dependency waves"] --> P3["Verify OS, health, and risky updates"]
+    end
+
+    subgraph Maintain["2. Maintain (playbooks/maintain.yml)"]
+        direction LR
+        M1["Waves maint_wave_0 through maint_wave_7"] --> M2["Final wave (maint_wave_control)"]
+    end
+
+    subgraph RebootVerify["3. Reboot and verify"]
+        direction LR
+        R1{"Is maint_reboot true?"} -->|Yes| R2["Rolling reboots (playbooks/reboot.yml)"]
+        R2 --> R3["Verify fleet (playbooks/verify.yml)"]
+        R1 -->|No| R3
+    end
+
+    Preflight --> Maintain --> RebootVerify
 ```
 
 ## Quick start

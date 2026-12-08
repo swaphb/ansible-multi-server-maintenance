@@ -36,21 +36,28 @@ In reboot mode (`playbooks/reboot.yml` or `maint_reboot=true`), any group listed
 
 ```mermaid
 flowchart TD
-    A["Detect control node (control_node.yml)"] --> B["Merge static, group, hypervisor, and discovered dependencies"]
-    B --> C{"Unknown refs or cycle?"}
-    C -->|Yes| D["Fail fast in preflight"]
-    C -->|No| E["Compute topological tiers and reverse blast radius"]
-    E --> F["Apply maint_ha_groups wave spacing in reboot mode"]
-    F --> G["Assign maint_wave_0..7 and maint_wave_control"]
-    G --> H["Execute waves sequentially (maintain.yml or reboot.yml)"]
-    H --> I{"Upstream dependency failed in earlier wave?"}
-    I -->|Yes| J["Abort downstream host when maint_dependency_abort_on_failure is true"]
-    I -->|No| K["Run wave tasks or reboot safety guards"]
-    K --> L{"Host in maint_wave_control during reboot?"}
-    L -->|Yes| M["Apply maint_control_node_reboot_policy (defer, schedule, or fail)"]
-    L -->|No| N["Drain, reboot, verify, and resume"]
-    N --> O["Post-maintenance verification (verify.yml)"]
-    M --> O
+    subgraph Plan["1. Build dependency graph (preflight)"]
+        direction LR
+        A["Detect control node"] --> B["Merge host, group, hypervisor, and live deps"] --> C{"Unknown ref or cycle?"}
+        C -->|Yes| D["Fail fast"]
+        C -->|No| E["Assign waves, HA spacing, and maint_wave_control"]
+    end
+
+    subgraph Waves["2. Execute waves sequentially (maint_wave_0..7, then maint_wave_control)"]
+        direction LR
+        F{"Upstream failed?"} -->|Yes| F1["Abort downstream host"]
+        F -->|No| H["Run wave tasks or reboot safety guards"]
+    end
+
+    subgraph Finish["3. Reboot and verify"]
+        direction LR
+        I{"Control node or ancestor?"} -->|Yes| J["Apply defer, schedule, or fail policy"]
+        I -->|No| K["Drain, reboot, verify, and resume"]
+        J --> L["Post-maintenance verify (verify.yml)"]
+        K --> L
+    end
+
+    Plan --> Waves --> Finish
 ```
 
 Both `playbooks/tasks/maintain_wave.yml` and `playbooks/tasks/reboot_wave.yml` record failed hosts in `maint_wave_failed_hosts` on `localhost`. When `maint_dependency_abort_on_failure: true` (default), any downstream host whose upstream dependency failed in an earlier wave aborts before making changes.
