@@ -505,6 +505,64 @@ class TestDependencyGraphLogic(unittest.TestCase):
             self.assertEqual(data["pve-01"]["wave"], "maint_wave_control")
             self.assertNotEqual(data["pve-02"]["wave"], "maint_wave_control")
 
+    def test_control_node_delegation_no_become_and_no_fact_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            inv = {
+                "all": {
+                    "vars": {"ansible_become": True},
+                    "children": {
+                        "flatcar": {
+                            "vars": {
+                                "maint_distro_profile": "flatcar",
+                                "ansible_user": "core",
+                            },
+                            "hosts": {
+                                "fake-flatcar": {"ansible_host": "192.0.2.40"},
+                            },
+                        }
+                    },
+                }
+            }
+            plays = [
+                {
+                    "name": "Verify control_node.yml ignores all.vars.ansible_become and delegates facts",
+                    "hosts": "all",
+                    "gather_facts": False,
+                    "tasks": [
+                        {
+                            "name": "Run control_node detection",
+                            "ansible.builtin.include_role": {
+                                "name": "preflight",
+                                "tasks_from": "control_node.yml",
+                            },
+                        },
+                        {
+                            "name": "Assert localhost facts did not leak onto remote target host",
+                            "ansible.builtin.assert": {
+                                "that": [
+                                    "(ansible_facts | default({})).get('system') is none",
+                                    "(ansible_facts | default({})).get('os_family') is none",
+                                    "not (maint_detected_control_node | bool)",
+                                ]
+                            },
+                        },
+                    ],
+                }
+            ]
+            inv_path = tmp_path / "hosts.yml"
+            pb_path = tmp_path / "playbook.yml"
+            inv_path.write_text(json.dumps(inv, indent=2), encoding="utf-8")
+            pb_path.write_text(json.dumps(plays, indent=2), encoding="utf-8")
+            proc = subprocess.run(
+                ["ansible-playbook", "-i", str(inv_path), str(pb_path)],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 class TestHomebrewStrictOptIn(unittest.TestCase):
     """Test Homebrew opt-in safety, HOMEBREW_NO_AUTO_UPDATE, --formula/--cask, and missing brew."""
