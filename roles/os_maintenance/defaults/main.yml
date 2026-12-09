@@ -24,6 +24,19 @@ maint_macos_stage_updates: false
 maint_pre_patch_hook: ""
 maint_post_patch_hook: ""
 
+# Pre/post active-service guard around OS patching
+# Snapshots watched + maint_verify_services units that are active before patching
+# and verifies they remain active afterward (catches package scripts such as
+# Debian containerd/docker.io upgrades leaving daemons stopped).
+maint_post_patch_service_guard: true
+maint_recover_stopped_services: false
+maint_post_patch_watched_services:
+  - containerd.service
+  - docker.socket
+  - docker.service
+  - podman.socket
+  - podman.service
+
 # Policy-driven stale service restarts
 maint_service_restart_policy: report
 maint_service_restart_allow: []

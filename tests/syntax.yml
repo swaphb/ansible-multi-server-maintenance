@@ -92,6 +92,16 @@
         name: os_maintenance
         tasks_from: distros/macos.yml
 
+    - name: Syntax check os_maintenance snapshot_services
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: snapshot_services.yml
+
+    - name: Syntax check os_maintenance verify_services_post_patch
+      ansible.builtin.import_role:
+        name: os_maintenance
+        tasks_from: verify_services_post_patch.yml
+
     - name: Syntax check os_maintenance service_restarts
       ansible.builtin.import_role:
         name: os_maintenance

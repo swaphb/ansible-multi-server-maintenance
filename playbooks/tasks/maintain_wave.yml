@@ -164,6 +164,8 @@
           stage_update: "{{ maint_stage_update | default(false) | bool }}"
           reboot_required: "{{ maint_reboot_required | default(false) }}"
           stale_services: "{{ maint_stale_services | default([]) }}"
+          stopped_after_patch: "{{ maint_stopped_after_patch_services | default([]) }}"
+          recovered_services: "{{ maint_recovered_after_patch_services | default([]) }}"
           risky_updates_flagged: "{{ maint_risky_flagged | default(maint_flagged_risky_updates | default([])) | length }}"
   rescue:
     - name: Mark failed host for downstream wave protection

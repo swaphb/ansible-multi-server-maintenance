@@ -1,0 +1,80 @@
+---
+- name: Build ordered list of watched services to snapshot before OS patching
+  ansible.builtin.set_fact:
+    _maint_pre_patch_watch_list: >-
+      {%- set seen = [] -%}
+      {%- for svc in (maint_post_patch_watched_services | default([])) + (maint_verify_services | default([])) -%}
+        {%- set s = svc | string | trim -%}
+        {%- if maint_effective_distro == 'alpine' -%}
+          {%- if s.endswith('.socket') -%}
+            {%- set s = '' -%}
+          {%- else -%}
+            {%- set s = s | regex_replace('\\.service$', '') -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- if (s | length > 0) and (s not in seen) -%}
+          {%- set _ = seen.append(s) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ seen | to_json }}
+
+- name: Parse ordered pre-patch service watch list
+  ansible.builtin.set_fact:
+    maint_post_patch_effective_watch_list: "{{ _maint_pre_patch_watch_list | from_json }}"
+    maint_pre_patch_active_services: []
+    maint_stopped_after_patch_services: []
+    maint_recovered_after_patch_services: []
+
+- name: Snapshot active systemd services before OS patching
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ item }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_pre_patch_systemd_res
+  loop: "{{ maint_post_patch_effective_watch_list }}"
+  when:
+    - maint_effective_distro != 'alpine'
+    - (maint_post_patch_effective_watch_list | length) > 0
+
+- name: Snapshot active OpenRC services before OS patching
+  ansible.builtin.command:
+    argv:
+      - rc-service
+      - "{{ item }}"
+      - status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_pre_patch_openrc_res
+  loop: "{{ maint_post_patch_effective_watch_list }}"
+  when:
+    - maint_effective_distro == 'alpine'
+    - (maint_post_patch_effective_watch_list | length) > 0
+
+- name: Record services that were active prior to OS patching
+  ansible.builtin.set_fact:
+    _maint_pre_patch_active_json: >-
+      {%- set active = [] -%}
+      {%- set results = (
+            _maint_pre_patch_openrc_res.results | default([])
+            if (maint_effective_distro == 'alpine')
+            else _maint_pre_patch_systemd_res.results | default([])
+          ) -%}
+      {%- for res in results -%}
+        {%- if not (res.skipped | default(false)) and (res.rc | default(1)) == 0 -%}
+          {%- if maint_effective_distro == 'alpine' or ((res.stdout | default('') | trim) == 'active') -%}
+            {%- set _ = active.append(res.item) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ active | to_json }}
+  when: (maint_post_patch_effective_watch_list | length) > 0
+
+- name: Publish pre-patch active services fact
+  ansible.builtin.set_fact:
+    maint_pre_patch_active_services: "{{ _maint_pre_patch_active_json | from_json }}"
+  when: _maint_pre_patch_active_json is defined

@@ -10,10 +10,12 @@
 
 1. Validates `maint_patch_mode`, `maint_service_restart_policy`, and `maint_effective_distro`.
 2. Runs optional `maint_pre_patch_hook` with `no_log: true` when an OS update or staging action is active (outside `--check` mode).
-3. Includes `tasks/distros/<maint_effective_distro>.yml` when updates or immutable staging are enabled and `maint_patch_mode` is not `check_only`.
-4. Includes `tasks/service_restarts.yml` on mutable Linux hosts outside raw mode.
-5. Includes `tasks/cleanup.yml` outside raw mode when at least one cleanup toggle is `true`.
-6. Runs optional `maint_post_patch_hook` with `no_log: true` when an OS action was active.
+3. Includes `tasks/snapshot_services.yml` on mutable Linux hosts when `maint_post_patch_service_guard` is `true` to record which watched and verified services are active before patching.
+4. Includes `tasks/distros/<maint_effective_distro>.yml` when updates or immutable staging are enabled and `maint_patch_mode` is not `check_only`.
+5. Always runs `tasks/verify_services_post_patch.yml` outside `--check` mode (even when the distro patching step fails) to detect previously active services left stopped by package scripts, failing loudly or starting them back up in dependency order when `maint_recover_stopped_services` is `true` while preserving any original upgrade failure.
+6. Includes `tasks/service_restarts.yml` on mutable Linux hosts outside raw mode.
+7. Includes `tasks/cleanup.yml` outside raw mode when at least one cleanup toggle is `true`.
+8. Runs optional `maint_post_patch_hook` with `no_log: true` when an OS action was active.
 
 For per-distro patching semantics, exemption behavior, and stale-service policies, see [distros-and-patching.md](/docs/distros-and-patching.md).
 
@@ -42,6 +44,9 @@ All defaults live in [roles/os_maintenance/defaults/main.yml](/roles/os_maintena
 | `maint_macos_stage_updates` | `false` | Downloads macOS updates via `softwareupdate --download --all` without rebooting when `maint_patch_mode` is `all`. |
 | `maint_pre_patch_hook` | `""` | Optional operator command (`argv` list or command string) run with `no_log: true` before patching. |
 | `maint_post_patch_hook` | `""` | Optional operator command (`argv` list or command string) run with `no_log: true` after patching. |
+| `maint_post_patch_service_guard` | `true` | Snapshots active watched and `maint_verify_services` units before OS patching and checks them afterward on mutable Linux hosts. |
+| `maint_recover_stopped_services` | `false` | Starts previously active services left stopped by OS package scripts in dependency order and verifies they return active. When `false`, the host fails loudly instead. |
+| `maint_post_patch_watched_services` | `containerd.service`, `docker.socket`, `docker.service`, `podman.socket`, `podman.service` | Ordered default unit list checked alongside `maint_verify_services` by the pre-patch and post-patch service guard. On Alpine (OpenRC), `.socket` entries are dropped and `.service` suffixes are stripped. |
 | `maint_service_restart_policy` | `report` | Stale service restart mode (`report`, `allowlist`, `safe_only`). |
 | `maint_service_restart_allow` | `[]` | Services permitted to restart when `maint_service_restart_policy` is `allowlist`. |
 | `maint_service_restart_exclude` | 14 core globs | Protected unit globs (`dbus*`, `systemd-*`, `networking*`, `NetworkManager*`, `sshd*`, `ssh*`, `docker*`, `containerd*`, `podman*`, `postgresql*`, `mariadb*`, `mysql*`, `gitea-runner*`, `tailscaled*`) excluded under `safe_only`. |

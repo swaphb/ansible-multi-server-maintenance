@@ -79,6 +79,19 @@ Preflight inspects disk usage via `df -P` on `/` and `/var`, plus `/boot` on non
 
 Operators can define `maint_pre_patch_hook` and `maint_post_patch_hook` as an `argv` list or command string. In `playbooks/maintain.yml`, the wave wrapper executes these hooks with `no_log: true` around the full maintenance sequence on each host, and skips them in `--check` mode. When `roles/os_maintenance` is invoked standalone, the role runs those hooks around the distro patching step when an OS action is active.
 
+## Pre-patch and post-patch active-service guard
+
+Package maintainer scripts on mutable Linux hosts can stop a daemon during an upgrade and leave it inactive. For example, Debian upgrades to `containerd` or `docker.io` can stop `containerd.service`, `docker.socket`, and `docker.service` without restarting them.
+
+When `maint_post_patch_service_guard` is `true` (default), `roles/os_maintenance` probes every unit in `maint_post_patch_watched_services` (`containerd.service`, `docker.socket`, `docker.service`, `podman.socket`, `podman.service`) plus `maint_verify_services` before patching and records which units are active. On Alpine Linux (OpenRC), the watch list automatically drops systemd `.socket` units, strips trailing `.service` suffixes, and deduplicates names in order before calling `rc-service`.
+
+Outside `--check` mode, the post-patch check runs in an `always` block even if the OS upgrade step fails, so a broken package script cannot leave watched daemons down without detection or recovery.
+
+- When `maint_recover_stopped_services` is `false` (default), any previously active unit that is no longer active fails the host with the list of stopped units (alongside the original upgrade error if patching failed).
+- When `maint_recover_stopped_services` is `true`, the role starts each stopped unit in watch-list order and retries health verification until every recovered unit reports active. If the OS upgrade step failed, the role re-raises the original upgrade error after recovery finishes and skips later maintenance tasks.
+
+Units that were inactive or absent before patching are never started.
+
 ## Stale service restarts
 
 After patching mutable Linux hosts, `os_maintenance` evaluates `maint_stale_services`, collected from `needrestart -b` on Debian, `needs-restarting -s` on RedHat, and `zypper ps -s` on SUSE.

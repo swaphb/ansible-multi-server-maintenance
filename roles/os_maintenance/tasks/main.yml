@@ -62,9 +62,73 @@
       maint_patch_mode={{ maint_patch_mode }}).
   when: not (_maint_os_action_active | bool)
 
-- name: Execute distro-specific OS maintenance tasks
-  ansible.builtin.include_tasks: "distros/{{ maint_effective_distro }}.yml"
+- name: Initialize OS patching failure tracking facts
+  ansible.builtin.set_fact:
+    _maint_distro_patch_failed: false
+    _maint_distro_patch_error: ""
+    maint_pre_patch_active_services: []
+    maint_stopped_after_patch_services: []
+    maint_recovered_after_patch_services: []
+
+- name: Snapshot active watched services before OS patching
+  ansible.builtin.include_tasks: snapshot_services.yml
+  when:
+    - _maint_os_action_active | bool
+    - maint_post_patch_service_guard | default(true) | bool
+    - not (maint_is_immutable | default(false) | bool)
+    - maint_effective_distro != 'macos'
+    - not (maint_raw_mode | default(false) | bool)
+
+- name: Execute distro-specific OS maintenance with post-patch service guard
   when: _maint_os_action_active | bool
+  block:
+    - name: Execute distro-specific OS maintenance tasks
+      ansible.builtin.include_tasks: "distros/{{ maint_effective_distro }}.yml"
+  rescue:
+    - name: Record OS package maintenance failure for post-patch service guard
+      ansible.builtin.set_fact:
+        _maint_distro_patch_failed: true
+        _maint_distro_patch_error: >-
+          {{
+            (
+              ansible_failed_result.msg
+              | default('OS package maintenance task failed', true)
+            )
+            ~ (
+              (': ' ~ (ansible_failed_result.stderr | trim))
+              if ((ansible_failed_result.stderr | default('') | trim | length) > 0)
+              else ''
+            )
+          }}
+  always:
+    - name: Verify previously active watched services remained running after OS patching
+      ansible.builtin.include_tasks: verify_services_post_patch.yml
+      when:
+        - maint_post_patch_service_guard | default(true) | bool
+        - not ansible_check_mode
+        - not (maint_is_immutable | default(false) | bool)
+        - maint_effective_distro != 'macos'
+        - not (maint_raw_mode | default(false) | bool)
+        - (maint_pre_patch_active_services | default([]) | length) > 0
+
+- name: Re-raise OS package maintenance failure after post-patch service guard
+  ansible.builtin.fail:
+    msg: >-
+      {{
+        (
+          'OS package maintenance failed on ' ~ inventory_hostname ~ ': '
+          ~ (_maint_distro_patch_error | default('OS package maintenance task failed', true))
+          ~ ' (recovered previously active service(s) stopped before failure: '
+          ~ (maint_recovered_after_patch_services | join(', '))
+          ~ ').'
+        )
+        if ((maint_recovered_after_patch_services | default([]) | length) > 0)
+        else (
+          'OS package maintenance failed on ' ~ inventory_hostname ~ ': '
+          ~ (_maint_distro_patch_error | default('OS package maintenance task failed', true))
+        )
+      }}
+  when: _maint_distro_patch_failed | default(false) | bool
 
 - name: Evaluate and apply stale service restart policy
   ansible.builtin.include_tasks: service_restarts.yml

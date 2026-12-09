@@ -1,0 +1,165 @@
+---
+- name: Re-check previously active systemd services after OS patching
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ item }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_post_patch_systemd_res
+  loop: "{{ maint_pre_patch_active_services | default([]) }}"
+  when:
+    - maint_effective_distro != 'alpine'
+    - (maint_pre_patch_active_services | default([]) | length) > 0
+
+- name: Re-check previously active OpenRC services after OS patching
+  ansible.builtin.command:
+    argv:
+      - rc-service
+      - "{{ item }}"
+      - status
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: _maint_post_patch_openrc_res
+  loop: "{{ maint_pre_patch_active_services | default([]) }}"
+  when:
+    - maint_effective_distro == 'alpine'
+    - (maint_pre_patch_active_services | default([]) | length) > 0
+
+- name: Identify previously active services stopped during OS patching
+  ansible.builtin.set_fact:
+    _maint_stopped_after_patch_json: >-
+      {%- set stopped = [] -%}
+      {%- set results = (
+            _maint_post_patch_openrc_res.results | default([])
+            if (maint_effective_distro == 'alpine')
+            else _maint_post_patch_systemd_res.results | default([])
+          ) -%}
+      {%- for res in results -%}
+        {%- if not (res.skipped | default(false)) -%}
+          {%- set is_up = (
+                (res.rc | default(1)) == 0
+                and (maint_effective_distro == 'alpine' or ((res.stdout | default('') | trim) == 'active'))
+              ) -%}
+          {%- if not is_up -%}
+            {%- set _ = stopped.append(res.item) -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ stopped | to_json }}
+  when: (maint_pre_patch_active_services | default([]) | length) > 0
+
+- name: Publish stopped post-patch services fact
+  ansible.builtin.set_fact:
+    maint_stopped_after_patch_services: "{{ _maint_stopped_after_patch_json | from_json }}"
+    maint_recovered_after_patch_services: []
+  when: _maint_stopped_after_patch_json is defined
+
+- name: Fail when OS patching left previously active services stopped and recovery is disabled
+  ansible.builtin.fail:
+    msg: >-
+      {{
+        (
+          'OS package maintenance failed on ' ~ inventory_hostname ~ ' ('
+          ~ (_maint_distro_patch_error | default('OS package maintenance task failed', true))
+          ~ ') and left previously active service(s) stopped: '
+          ~ (maint_stopped_after_patch_services | join(', '))
+          ~ '. Start them manually or re-run with -e maint_recover_stopped_services=true.'
+        )
+        if (_maint_distro_patch_failed | default(false) | bool)
+        else (
+          'OS patching on ' ~ inventory_hostname ~ ' left previously active service(s) stopped: '
+          ~ (maint_stopped_after_patch_services | join(', '))
+          ~ '. Start them manually or re-run with -e maint_recover_stopped_services=true.'
+        )
+      }}
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - not (maint_recover_stopped_services | default(false) | bool)
+
+- name: Recover previously active systemd services stopped by OS patching
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - start
+      - "{{ item }}"
+  changed_when: true
+  loop: "{{ maint_stopped_after_patch_services | default([]) }}"
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - maint_recover_stopped_services | default(false) | bool
+    - maint_effective_distro != 'alpine'
+    - not ansible_check_mode
+
+- name: Recover previously active OpenRC services stopped by OS patching
+  ansible.builtin.command:
+    argv:
+      - rc-service
+      - "{{ item }}"
+      - start
+  changed_when: true
+  loop: "{{ maint_stopped_after_patch_services | default([]) }}"
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - maint_recover_stopped_services | default(false) | bool
+    - maint_effective_distro == 'alpine'
+    - not ansible_check_mode
+
+- name: Verify recovered systemd services are active
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-active
+      - "{{ item }}"
+  check_mode: false
+  changed_when: false
+  retries: 4
+  delay: 3
+  register: _maint_recovered_systemd_res
+  until: >-
+    (_maint_recovered_systemd_res.rc | default(1)) == 0
+    and ((_maint_recovered_systemd_res.stdout | default('') | trim) == 'active')
+  loop: "{{ maint_stopped_after_patch_services | default([]) }}"
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - maint_recover_stopped_services | default(false) | bool
+    - maint_effective_distro != 'alpine'
+    - not ansible_check_mode
+
+- name: Verify recovered OpenRC services are running
+  ansible.builtin.command:
+    argv:
+      - rc-service
+      - "{{ item }}"
+      - status
+  check_mode: false
+  changed_when: false
+  retries: 4
+  delay: 3
+  register: _maint_recovered_openrc_res
+  until: (_maint_recovered_openrc_res.rc | default(1)) == 0
+  loop: "{{ maint_stopped_after_patch_services | default([]) }}"
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - maint_recover_stopped_services | default(false) | bool
+    - maint_effective_distro == 'alpine'
+    - not ansible_check_mode
+
+- name: Record recovered services after post-patch recovery succeeds
+  ansible.builtin.set_fact:
+    maint_recovered_after_patch_services: "{{ maint_stopped_after_patch_services }}"
+  when:
+    - (maint_stopped_after_patch_services | default([]) | length) > 0
+    - maint_recover_stopped_services | default(false) | bool
+    - not ansible_check_mode
+
+- name: Report recovered post-patch services
+  ansible.builtin.debug:
+    msg: >-
+      Recovered service(s) on {{ inventory_hostname }} that were active before
+      OS patching and stopped during package upgrades:
+      {{ maint_recovered_after_patch_services | join(', ') }}.
+  when: (maint_recovered_after_patch_services | default([]) | length) > 0

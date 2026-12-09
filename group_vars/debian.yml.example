@@ -20,6 +20,25 @@ maint_cleanup_pkg_cache: false
 maint_cleanup_old_kernels: false
 maint_keep_kernels: 2
 
-# Services asserted healthy in playbooks/verify.yml
+# Services asserted healthy in playbooks/verify.yml (also watched by the
+# pre/post active-service guard during OS patching)
 maint_verify_services:
   - ssh
+
+# Pre/post active-service guard: detects when apt upgrades (such as containerd
+# or docker.io) leave a previously active daemon stopped. Set to true to
+# automatically start stopped units back up in dependency order.
+maint_post_patch_service_guard: true
+maint_recover_stopped_services: false
+
+# Recommended risky-update rules for Debian/Ubuntu hosts running Docker Compose:
+# maint_risky_packages:
+#   - name: "docker.io"
+#     scope: os
+#     reason: "Docker engine upgrades stop running containers"
+#   - name: "containerd"
+#     scope: os
+#     reason: "containerd upgrades stop docker.service and running containers"
+#   - name: "runc"
+#     scope: os
+#     reason: "OCI runtime upgrades affect container lifecycle"

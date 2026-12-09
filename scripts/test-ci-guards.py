@@ -62,6 +62,7 @@ REQUIRED_FALSE_DEFAULTS = {
     "maint_suse_allow_dup",
     "maint_macos_softwareupdate_install",
     "maint_macos_stage_updates",
+    "maint_recover_stopped_services",
 }
 
 REQUIRED_POLICY_DEFAULTS = {
