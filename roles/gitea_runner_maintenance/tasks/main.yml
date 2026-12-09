@@ -14,16 +14,35 @@
     - maint_gitea_runner_enabled | bool
     - maint_gitea_runner_maintenance | bool
   block:
+    - name: Inspect Gitea runner systemd service state (raw mode)
+      ansible.builtin.raw: "systemctl is-active {{ maint_gitea_runner_service | quote }}"
+      register: gitea_runner_maintenance_service_raw
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      when: maint_raw_mode | default(false) | bool
+
     - name: Inspect Gitea runner systemd service state
       ansible.builtin.command:
         argv:
           - systemctl
           - is-active
           - "{{ maint_gitea_runner_service }}"
-      register: gitea_runner_maintenance_service_res
+      register: gitea_runner_maintenance_service_cmd
       check_mode: false
       changed_when: false
       failed_when: false
+      when: not (maint_raw_mode | default(false) | bool)
+
+    - name: Inspect Gitea runner container image and status only (raw mode)
+      ansible.builtin.raw: >-
+        docker inspect --format '{% raw %}{{.Config.Image}} {{.State.Status}}{% endraw %}'
+        {{ maint_gitea_runner_container | quote }}
+      register: gitea_runner_maintenance_container_raw
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      when: maint_raw_mode | default(false) | bool
 
     - name: Inspect Gitea runner container image and status only
       ansible.builtin.command:
@@ -33,10 +52,26 @@
           - --format
           - "{% raw %}{{.Config.Image}} {{.State.Status}}{% endraw %}"
           - "{{ maint_gitea_runner_container }}"
-      register: gitea_runner_maintenance_container_res
+      register: gitea_runner_maintenance_container_cmd
       check_mode: false
       changed_when: false
       failed_when: false
+      when: not (maint_raw_mode | default(false) | bool)
+
+    - name: Normalize Gitea runner inspection results
+      ansible.builtin.set_fact:
+        gitea_runner_maintenance_service_res: >-
+          {{
+            gitea_runner_maintenance_service_raw
+            if (maint_raw_mode | default(false) | bool)
+            else gitea_runner_maintenance_service_cmd
+          }}
+        gitea_runner_maintenance_container_res: >-
+          {{
+            gitea_runner_maintenance_container_raw
+            if (maint_raw_mode | default(false) | bool)
+            else gitea_runner_maintenance_container_cmd
+          }}
 
     - name: Record Gitea runner status facts
       ansible.builtin.set_fact:
@@ -44,13 +79,15 @@
         maint_gitea_runner_container_image: >-
           {{
             (gitea_runner_maintenance_container_res.stdout | trim).split()[0]
-            if (gitea_runner_maintenance_container_res.rc == 0 and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 1))
+            if ((gitea_runner_maintenance_container_res.rc | default(1)) == 0
+                and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 1))
             else 'unknown'
           }}
         maint_gitea_runner_container_state: >-
           {{
             (gitea_runner_maintenance_container_res.stdout | trim).split()[1]
-            if (gitea_runner_maintenance_container_res.rc == 0 and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 2))
+            if ((gitea_runner_maintenance_container_res.rc | default(1)) == 0
+                and ((gitea_runner_maintenance_container_res.stdout | trim).split() | length >= 2))
             else 'missing'
           }}
 
@@ -119,13 +156,30 @@
         - name: Execute Gitea runner drain, image pull, restart, verification, and resume
           when: not ansible_check_mode
           block:
+            - name: Run Gitea runner pre-restart drain command (raw mode)
+              ansible.builtin.raw: "{{ gitea_runner_maintenance_drain_argv | map('quote') | join(' ') }}"
+              register: gitea_runner_maintenance_drain_raw
+              changed_when: true
+              no_log: true
+              when:
+                - maint_raw_mode | default(false) | bool
+                - gitea_runner_maintenance_drain_argv | length > 0
+
             - name: Run Gitea runner pre-restart drain command
               ansible.builtin.command:
                 argv: "{{ gitea_runner_maintenance_drain_argv }}"
               register: gitea_runner_maintenance_drain_res
               changed_when: true
               no_log: true
-              when: gitea_runner_maintenance_drain_argv | length > 0
+              when:
+                - not (maint_raw_mode | default(false) | bool)
+                - gitea_runner_maintenance_drain_argv | length > 0
+
+            - name: Pull digest-pinned Gitea runner image (raw mode)
+              ansible.builtin.raw: "docker pull {{ maint_gitea_runner_image | quote }}"
+              register: gitea_runner_maintenance_pull_raw
+              changed_when: "'Image is up to date' not in (gitea_runner_maintenance_pull_raw.stdout | default(''))"
+              when: maint_raw_mode | default(false) | bool
 
             - name: Pull digest-pinned Gitea runner image
               ansible.builtin.command:
@@ -135,12 +189,31 @@
                   - "{{ maint_gitea_runner_image }}"
               register: gitea_runner_maintenance_pull_res
               changed_when: "'Image is up to date' not in (gitea_runner_maintenance_pull_res.stdout | default(''))"
+              when: not (maint_raw_mode | default(false) | bool)
+
+            - name: Restart managed Gitea runner systemd service (raw mode)
+              ansible.builtin.raw: "systemctl restart {{ maint_gitea_runner_service | quote }}"
+              become: true
+              changed_when: true
+              when: maint_raw_mode | default(false) | bool
 
             - name: Restart managed Gitea runner systemd service
               ansible.builtin.systemd_service:
                 name: "{{ maint_gitea_runner_service }}"
                 state: restarted
               become: true
+              when: not (maint_raw_mode | default(false) | bool)
+
+            - name: Verify Gitea runner systemd service is active after restart (raw mode)
+              ansible.builtin.raw: "systemctl is-active {{ maint_gitea_runner_service | quote }}"
+              register: gitea_runner_maintenance_post_service_raw
+              changed_when: false
+              retries: 6
+              delay: 5
+              until: >-
+                gitea_runner_maintenance_post_service_raw.rc == 0
+                and (gitea_runner_maintenance_post_service_raw.stdout | trim == 'active')
+              when: maint_raw_mode | default(false) | bool
 
             - name: Verify Gitea runner systemd service is active after restart
               ansible.builtin.command:
@@ -148,13 +221,27 @@
                   - systemctl
                   - is-active
                   - "{{ maint_gitea_runner_service }}"
-              register: gitea_runner_maintenance_post_service_res
+              register: gitea_runner_maintenance_post_service_cmd
               changed_when: false
               retries: 6
               delay: 5
               until: >-
-                gitea_runner_maintenance_post_service_res.rc == 0
-                and (gitea_runner_maintenance_post_service_res.stdout | trim == 'active')
+                gitea_runner_maintenance_post_service_cmd.rc == 0
+                and (gitea_runner_maintenance_post_service_cmd.stdout | trim == 'active')
+              when: not (maint_raw_mode | default(false) | bool)
+
+            - name: Verify Gitea runner container is running after restart (raw mode)
+              ansible.builtin.raw: >-
+                docker inspect --format '{% raw %}{{.State.Status}}{% endraw %}'
+                {{ maint_gitea_runner_container | quote }}
+              register: gitea_runner_maintenance_post_container_raw
+              changed_when: false
+              retries: 6
+              delay: 5
+              until: >-
+                gitea_runner_maintenance_post_container_raw.rc == 0
+                and (gitea_runner_maintenance_post_container_raw.stdout | trim == 'running')
+              when: maint_raw_mode | default(false) | bool
 
             - name: Verify Gitea runner container is running after restart
               ansible.builtin.command:
@@ -164,13 +251,29 @@
                   - --format
                   - "{% raw %}{{.State.Status}}{% endraw %}"
                   - "{{ maint_gitea_runner_container }}"
-              register: gitea_runner_maintenance_post_container_res
+              register: gitea_runner_maintenance_post_container_cmd
               changed_when: false
               retries: 6
               delay: 5
               until: >-
-                gitea_runner_maintenance_post_container_res.rc == 0
-                and (gitea_runner_maintenance_post_container_res.stdout | trim == 'running')
+                gitea_runner_maintenance_post_container_cmd.rc == 0
+                and (gitea_runner_maintenance_post_container_cmd.stdout | trim == 'running')
+              when: not (maint_raw_mode | default(false) | bool)
+
+            - name: Normalize Gitea runner post-restart verification results
+              ansible.builtin.set_fact:
+                gitea_runner_maintenance_post_service_res: >-
+                  {{
+                    gitea_runner_maintenance_post_service_raw
+                    if (maint_raw_mode | default(false) | bool)
+                    else gitea_runner_maintenance_post_service_cmd
+                  }}
+                gitea_runner_maintenance_post_container_res: >-
+                  {{
+                    gitea_runner_maintenance_post_container_raw
+                    if (maint_raw_mode | default(false) | bool)
+                    else gitea_runner_maintenance_post_container_cmd
+                  }}
 
             - name: Assert Gitea runner service and container are healthy before resuming
               ansible.builtin.assert:
@@ -182,10 +285,21 @@
                   service='{{ gitea_runner_maintenance_post_service_res.stdout | default('unknown') | trim }}',
                   container='{{ gitea_runner_maintenance_post_container_res.stdout | default('unknown') | trim }}'.
 
+            - name: Run Gitea runner post-verification resume command (raw mode)
+              ansible.builtin.raw: "{{ gitea_runner_maintenance_resume_argv | map('quote') | join(' ') }}"
+              register: gitea_runner_maintenance_resume_raw
+              changed_when: true
+              no_log: true
+              when:
+                - maint_raw_mode | default(false) | bool
+                - gitea_runner_maintenance_resume_argv | length > 0
+
             - name: Run Gitea runner post-verification resume command
               ansible.builtin.command:
                 argv: "{{ gitea_runner_maintenance_resume_argv }}"
               register: gitea_runner_maintenance_resume_res
               changed_when: true
               no_log: true
-              when: gitea_runner_maintenance_resume_argv | length > 0
+              when:
+                - not (maint_raw_mode | default(false) | bool)
+                - gitea_runner_maintenance_resume_argv | length > 0

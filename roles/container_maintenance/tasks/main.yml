@@ -10,6 +10,16 @@
 - name: Inspect and maintain container runtime when not disabled
   when: maint_container_runtime != 'none'
   block:
+    - name: Check whether docker binary is installed (raw mode)
+      ansible.builtin.raw: command -v docker
+      register: container_maintenance_docker_bin_raw
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      when:
+        - maint_raw_mode | default(false) | bool
+        - maint_container_runtime in ['auto', 'docker']
+
     - name: Check whether docker binary is installed
       ansible.builtin.command:
         argv:
@@ -18,11 +28,23 @@
           - 'command -v "$1"'
           - sh
           - docker
-      register: container_maintenance_docker_bin
+      register: container_maintenance_docker_bin_cmd
       check_mode: false
       changed_when: false
       failed_when: false
-      when: maint_container_runtime in ['auto', 'docker']
+      when:
+        - not (maint_raw_mode | default(false) | bool)
+        - maint_container_runtime in ['auto', 'docker']
+
+    - name: Check whether podman binary is installed (raw mode)
+      ansible.builtin.raw: command -v podman
+      register: container_maintenance_podman_bin_raw
+      check_mode: false
+      changed_when: false
+      failed_when: false
+      when:
+        - maint_raw_mode | default(false) | bool
+        - maint_container_runtime in ['auto', 'podman']
 
     - name: Check whether podman binary is installed
       ansible.builtin.command:
@@ -32,35 +54,66 @@
           - 'command -v "$1"'
           - sh
           - podman
-      register: container_maintenance_podman_bin
+      register: container_maintenance_podman_bin_cmd
       check_mode: false
       changed_when: false
       failed_when: false
-      when: maint_container_runtime in ['auto', 'podman']
+      when:
+        - not (maint_raw_mode | default(false) | bool)
+        - maint_container_runtime in ['auto', 'podman']
 
     - name: Select active container runtime
       ansible.builtin.set_fact:
         maint_detected_container_runtime: >-
-          {%- if maint_container_runtime == 'docker' -%}
-            {{ 'docker' if (container_maintenance_docker_bin.rc | default(1) == 0) else '' }}
-          {%- elif maint_container_runtime == 'podman' -%}
-            {{ 'podman' if (container_maintenance_podman_bin.rc | default(1) == 0) else '' }}
-          {%- elif container_maintenance_docker_bin.rc | default(1) == 0 -%}
-            docker
-          {%- elif container_maintenance_podman_bin.rc | default(1) == 0 -%}
-            podman
-          {%- endif -%}
+          {{
+            (
+              'docker'
+              if (
+                maint_container_runtime in ['auto', 'docker']
+                and (
+                  (container_maintenance_docker_bin_raw.rc | default(1) == 0)
+                  if (maint_raw_mode | default(false) | bool)
+                  else (container_maintenance_docker_bin_cmd.rc | default(1) == 0)
+                )
+              )
+              else (
+                'podman'
+                if (
+                  maint_container_runtime in ['auto', 'podman']
+                  and (
+                    (container_maintenance_podman_bin_raw.rc | default(1) == 0)
+                    if (maint_raw_mode | default(false) | bool)
+                    else (container_maintenance_podman_bin_cmd.rc | default(1) == 0)
+                  )
+                )
+                else 'none'
+              )
+            )
+          }}
 
     - name: Report when no supported container runtime is present
       ansible.builtin.debug:
         msg: >-
           No supported container runtime detected on {{ inventory_hostname }}
           (requested='{{ maint_container_runtime }}'); skipping container maintenance.
-      when: maint_detected_container_runtime | trim | length == 0
+      when: maint_detected_container_runtime not in ['docker', 'podman']
 
     - name: Run container runtime inspection and optional safe prune
-      when: maint_detected_container_runtime | trim | length > 0
+      when: maint_detected_container_runtime in ['docker', 'podman']
       block:
+        - name: Check container runtime daemon health (raw mode)
+          ansible.builtin.raw: >-
+            {{
+              "docker info --format '{{.ServerVersion}}'"
+              if (maint_detected_container_runtime == 'docker')
+              else "podman info --format '{{.Version.Version}}'"
+            }}
+          register: container_maintenance_info_raw
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when: maint_raw_mode | default(false) | bool
+
         - name: Check container runtime daemon health
           ansible.builtin.command:
             argv: >-
@@ -69,21 +122,31 @@
                 if (maint_detected_container_runtime == 'docker')
                 else ['podman', 'info', '--format', '{% raw %}{{.Version.Version}}{% endraw %}']
               }}
-          register: container_maintenance_info_res
+          register: container_maintenance_info_cmd
           check_mode: false
           changed_when: false
           failed_when: false
+          when: not (maint_raw_mode | default(false) | bool)
 
         - name: Record container runtime health fact
           ansible.builtin.set_fact:
-            maint_container_runtime_healthy: "{{ container_maintenance_info_res.rc == 0 }}"
+            container_maintenance_info_res: >-
+              {{
+                container_maintenance_info_raw
+                if (maint_raw_mode | default(false) | bool)
+                else container_maintenance_info_cmd
+              }}
+
+        - name: Record container runtime health summary facts
+          ansible.builtin.set_fact:
+            maint_container_runtime_healthy: "{{ (container_maintenance_info_res.rc | default(1)) == 0 }}"
             maint_container_runtime_version: "{{ container_maintenance_info_res.stdout | default('') | trim }}"
 
         - name: Warn when detected container runtime is unhealthy
           ansible.builtin.debug:
             msg: >-
               WARNING: Container runtime '{{ maint_detected_container_runtime }}' on {{ inventory_hostname }}
-              failed health check (rc={{ container_maintenance_info_res.rc }}).
+              failed health check (rc={{ container_maintenance_info_res.rc | default(1) }}).
           when:
             - not (maint_container_runtime_healthy | bool)
             - not (maint_container_prune_enabled | bool)
@@ -92,10 +155,20 @@
           ansible.builtin.fail:
             msg: >-
               Container runtime '{{ maint_detected_container_runtime }}' on {{ inventory_hostname }}
-              is unhealthy (rc={{ container_maintenance_info_res.rc }}); aborting prune.
+              is unhealthy (rc={{ container_maintenance_info_res.rc | default(1) }}); aborting prune.
           when:
             - not (maint_container_runtime_healthy | bool)
             - maint_container_prune_enabled | bool
+
+        - name: Inspect container runtime disk usage (raw mode)
+          ansible.builtin.raw: "{{ maint_detected_container_runtime }} system df"
+          register: container_maintenance_df_raw
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when:
+            - maint_raw_mode | default(false) | bool
+            - maint_container_runtime_healthy | bool
 
         - name: Inspect container runtime disk usage
           ansible.builtin.command:
@@ -103,15 +176,24 @@
               - "{{ maint_detected_container_runtime }}"
               - system
               - df
-          register: container_maintenance_df_res
+          register: container_maintenance_df_cmd
           check_mode: false
           changed_when: false
           failed_when: false
-          when: maint_container_runtime_healthy | bool
+          when:
+            - not (maint_raw_mode | default(false) | bool)
+            - maint_container_runtime_healthy | bool
 
         - name: Record container disk usage fact
           ansible.builtin.set_fact:
-            maint_container_disk_usage: "{{ container_maintenance_df_res.stdout | default('') }}"
+            maint_container_disk_usage: >-
+              {{
+                (
+                  container_maintenance_df_raw.stdout
+                  if (maint_raw_mode | default(false) | bool)
+                  else container_maintenance_df_cmd.stdout
+                ) | default('')
+              }}
           when: maint_container_runtime_healthy | bool
 
         - name: Report container runtime health and disk usage
@@ -132,6 +214,19 @@
             - maint_container_prune_enabled | bool
             - ansible_check_mode
 
+        - name: Prune dangling container images only (raw mode, never volumes)
+          ansible.builtin.raw: >-
+            {{ maint_detected_container_runtime }} image prune -f --filter {{ ('until=' ~ maint_container_prune_until) | quote }}
+          register: container_maintenance_image_prune_raw
+          changed_when: >-
+            'Total reclaimed space: 0B' not in (container_maintenance_image_prune_raw.stdout | default(''))
+            and (container_maintenance_image_prune_raw.stdout | default('') | trim | length > 0)
+          when:
+            - maint_raw_mode | default(false) | bool
+            - maint_container_runtime_healthy | bool
+            - maint_container_prune_enabled | bool
+            - not ansible_check_mode
+
         - name: Prune dangling container images only (never volumes)
           ansible.builtin.command:
             argv:
@@ -146,6 +241,19 @@
             'Total reclaimed space: 0B' not in (container_maintenance_image_prune_res.stdout | default(''))
             and (container_maintenance_image_prune_res.stdout | default('') | trim | length > 0)
           when:
+            - not (maint_raw_mode | default(false) | bool)
+            - maint_container_runtime_healthy | bool
+            - maint_container_prune_enabled | bool
+            - not ansible_check_mode
+
+        - name: Check whether builder prune subcommand is supported (raw mode)
+          ansible.builtin.raw: "{{ maint_detected_container_runtime }} builder prune --help"
+          register: container_maintenance_builder_help_raw
+          check_mode: false
+          changed_when: false
+          failed_when: false
+          when:
+            - maint_raw_mode | default(false) | bool
             - maint_container_runtime_healthy | bool
             - maint_container_prune_enabled | bool
             - not ansible_check_mode
@@ -157,14 +265,30 @@
               - builder
               - prune
               - --help
-          register: container_maintenance_builder_help_res
+          register: container_maintenance_builder_help_cmd
           check_mode: false
           changed_when: false
           failed_when: false
           when:
+            - not (maint_raw_mode | default(false) | bool)
             - maint_container_runtime_healthy | bool
             - maint_container_prune_enabled | bool
             - not ansible_check_mode
+
+        - name: Prune container build cache only (raw mode, never volumes)
+          ansible.builtin.raw: >-
+            {{ maint_detected_container_runtime }} builder prune -f --filter {{ ('until=' ~ maint_container_prune_until) | quote }}
+          register: container_maintenance_builder_prune_raw
+          changed_when: >-
+            'Total: 0B' not in (container_maintenance_builder_prune_raw.stdout | default(''))
+            and 'Total reclaimed space: 0B' not in (container_maintenance_builder_prune_raw.stdout | default(''))
+            and (container_maintenance_builder_prune_raw.stdout | default('') | trim | length > 0)
+          when:
+            - maint_raw_mode | default(false) | bool
+            - maint_container_runtime_healthy | bool
+            - maint_container_prune_enabled | bool
+            - not ansible_check_mode
+            - container_maintenance_builder_help_raw.rc | default(1) == 0
 
         - name: Prune container build cache only (never volumes)
           ansible.builtin.command:
@@ -181,7 +305,8 @@
             and 'Total reclaimed space: 0B' not in (container_maintenance_builder_prune_res.stdout | default(''))
             and (container_maintenance_builder_prune_res.stdout | default('') | trim | length > 0)
           when:
+            - not (maint_raw_mode | default(false) | bool)
             - maint_container_runtime_healthy | bool
             - maint_container_prune_enabled | bool
             - not ansible_check_mode
-            - container_maintenance_builder_help_res.rc | default(1) == 0
+            - container_maintenance_builder_help_cmd.rc | default(1) == 0
